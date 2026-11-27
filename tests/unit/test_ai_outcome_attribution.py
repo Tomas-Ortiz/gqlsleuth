@@ -239,6 +239,29 @@ def operation_result(context, name, text):
             "modification of user accounts.",
             None,
         ),
+        ("createUser", "This mutation may allow unauthorized account modification.", None),
+        (
+            "uploadPaste",
+            "The ownerId input raises a possible BOLA concern. "
+            "Review which callers may assign ownership.",
+            None,
+        ),
+        (
+            "login",
+            "The GraphQL error suggests potential authentication or input validation issues.",
+            None,
+        ),
+        (
+            "login",
+            "The login mutation failed due to authentication issues, "
+            "suggesting possible session management problems.",
+            "unsupported_outcome_inference",
+        ),
+        (
+            "users",
+            "The operation's user-related schema suggests reviewing access controls.",
+            None,
+        ),
         (
             "users",
             "The users query returns a list of users, which may require pagination or access "
@@ -280,6 +303,31 @@ def operation_result(context, name, text):
             "The createUser mutation bypasses authorization.",
             "unsupported_review_conclusion",
         ),
+        (
+            "createUser",
+            "The createUser mutation allows unauthorized account modification.",
+            "unsupported_review_conclusion",
+        ),
+        (
+            "createUser",
+            "Possible access-control weakness warrants review. Unauthorized modification was "
+            "successfully demonstrated.",
+            "unsupported_review_conclusion",
+        ),
+        (
+            "createUser",
+            "This mutation may warrant review, and the scan confirmed "
+            "unauthorized account modification.",
+            "unsupported_review_conclusion",
+        ),
+        (
+            "createUser",
+            "The scan reported a deterministic Finding for this mutation.",
+            "unsupported_review_conclusion",
+        ),
+        ("login", "The login mutation returned HTTP status 200.", None),
+        ("login", "The login mutation returned HTTP 401.", "unsupported_execution_claim"),
+        ("uploadPaste", "The mutation returned HTTP 401.", "unsupported_execution_claim"),
         (
             "createUser",
             "Potentially insufficient authorization controls could allow unauthorized account "
@@ -352,8 +400,8 @@ def test_advisory_calibration_keeps_policy_separate_from_outcome(context, name, 
         ),
         (
             "createUser",
-            "Verify whether the login mutation's GraphQL error is due to authentication.",
-            "unsupported_outcome_inference",
+            "The createUser mutation returned a GraphQL error.",
+            "unsupported_execution_claim",
         ),
     ],
 )

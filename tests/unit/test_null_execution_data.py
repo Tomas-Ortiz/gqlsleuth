@@ -224,4 +224,4 @@ def test_ai_status_metadata_is_not_a_returned_data_claim(execute):
     assert "response_body" not in serialize_context(context)
     prompt = build_system_prompt(context)
     assert "Top-level GraphQL data may be null even with SUCCESS" in prompt
-    assert "never infer returned data or a meaningful application result from SUCCESS" in prompt
+    assert "Do not invent HTTP results, response contents" in " ".join(prompt.split())

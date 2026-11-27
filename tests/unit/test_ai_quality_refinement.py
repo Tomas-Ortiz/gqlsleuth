@@ -73,40 +73,31 @@ def interpret_mock(scan, context, payload, monkeypatch, *, timeout=600):
 @pytest.mark.parametrize(
     "name,text",
     [
-        ("updateUser", "updateUser may allow unauthorized modifications."),
-        ("deleteUser", "deleteUser may allow unauthorized deletion."),
-        ("createComment", "createComment could enable unauthorized content creation."),
-        ("updateAlbum", "updateAlbum might permit unauthorized ownership changes."),
-        ("updateComment", "updateComment potentially allows unauthorized edits."),
-        ("createUser", "createUser may permit account creation without authorization."),
-        ("updateUser", "This mutation could permit the unauthorised modification of records."),
-        ("deleteUser", "This mutation may allow users to delete records without authorization."),
+        ("updateUser", "This mutation may allow unauthorized modifications."),
+        ("updateAlbum", "If ownership is unchecked, this mutation could permit ownership changes."),
+        ("createUser", "The operation might allow account creation without authorization."),
     ],
 )
-@pytest.mark.parametrize("field", ["interpretation", "manual_follow_up"])
-def test_speculative_effects_withheld_without_repair_calls(
-    prepared, monkeypatch, name, text, field
+def test_advisory_effects_survive_production_path_without_retries(
+    prepared, monkeypatch, name, text
 ):
     scan, context = prepared
-    payload = security_answer_fields(context)
-    item = next(
-        i for i in payload["operation_interpretations"] if i["operation"].endswith("/" + name)
-    )
     operation = next(o for o in context.operations if o.name == name)
     assert not operation.attempted
-    item[field] = text
+    payload = security_answer_fields(context)
+    item = next(
+        i for i in payload["operation_interpretations"] if i["operation"] == operation.operation
+    )
+    item["interpretation"] = text
     result = interpret_mock(scan, context, payload, monkeypatch)
-    assert result.quality_warnings == ("unsupported_review_conclusion",)
-    assert text not in str(result)
-    assert len(result.withheld_fields) == 1
+    assert result.quality_warnings == result.withheld_fields == ()
     retained = next(
         i
         for i in result.interpretation.operation_interpretations
-        if i.operation == item["operation"]
+        if i.operation == operation.operation
     )
-    assert getattr(retained, field) == WITHHELD_PROSE
-    sibling = "manual_follow_up" if field == "interpretation" else "interpretation"
-    assert getattr(retained, sibling) == item[sibling]
+    assert retained.interpretation == text
+    assert retained.manual_follow_up == item["manual_follow_up"]
 
 
 @pytest.mark.parametrize(
@@ -194,7 +185,7 @@ def test_each_real_prose_field_checked_once_with_no_global_recheck(prepared, mon
     _, context = prepared
     payload = security_answer_fields(context)
     payload["operation_interpretations"][0]["interpretation"] = (
-        "The operation may allow unauthorized modifications."
+        "The operation allows unauthorized modifications."
     )
     original = validate_interpretation(json.dumps(payload), context)
     expected = Counter(text for text, _, _ in prose_entries(original))
@@ -222,7 +213,7 @@ def test_twelve_operation_accounting_and_all_output_surfaces(
     context = build_ai_context(scan)
     assert (context.metadata.operations_included, context.metadata.operations_omitted) == (12, 20)
     payload = security_answer_fields(context)
-    bad = "The operation may allow unauthorized modifications. REJECTED_2B_CANARY."
+    bad = "The operation allows unauthorized modifications. REJECTED_2B_CANARY."
     for item in payload["operation_interpretations"][:7]:
         item["interpretation"] = bad
     if extra_follow_up:
@@ -293,8 +284,8 @@ def test_prompt_and_schema_guide_grounded_concise_roles_without_budget_change(pr
     _, context = prepared
     prompt = build_system_prompt(context)
     assert "Start each interpretation with a supplied structural fact" in prompt
-    assert "May allow/could enable/potential risk are legitimate conditional analysis" in prompt
-    assert "do not repeat one checklist" in prompt
+    assert "propose a plausible security hypothesis" in prompt
+    assert "Avoid repeating a generic checklist" in prompt
     schema = build_response_schema(context)
     operation = schema["$defs"]["AIOperationInterpretation"]["properties"]
     assert operation["interpretation"]["maxLength"] == 300
@@ -321,7 +312,7 @@ def test_scoped_confirmed_finding_survives_without_generalization(prepared):
     }
     original = validate_interpretation(json.dumps(payload), context)
     assert enforce_interpretation_grounding(original, context) == (original, (), ())
-    payload["summary_interpretation"]["text"] = "The API may allow unauthorized modifications."
+    payload["summary_interpretation"]["text"] = "The API allows unauthorized modifications."
     filtered, warnings, withheld = enforce_interpretation_grounding(
         validate_interpretation(json.dumps(payload), context), context
     )
@@ -332,7 +323,7 @@ def test_scoped_confirmed_finding_survives_without_generalization(prepared):
 def test_quality_categories_fields_and_affected_operations_are_distinct(prepared, monkeypatch):
     scan, context = prepared
     payload = security_answer_fields(context)
-    bad = "The target appears secure. The operation may allow unauthorized modifications."
+    bad = "The target appears secure. The operation allows unauthorized modifications."
     payload["summary_interpretation"]["text"] = bad
     payload["limitations"] = [{"references": [], "text": bad}]
     payload["operation_interpretations"][0]["manual_follow_up"] = bad
@@ -353,7 +344,9 @@ def test_mixed_claim_field_withheld_while_independent_guidance_remains(prepared,
     scan, context = prepared
     payload = security_answer_fields(context)
     item = payload["operation_interpretations"][0]
-    item["interpretation"] = "The schema exposes this operation. It may allow unauthorized edits."
+    item["interpretation"] = (
+        "The schema warrants an authorization review. The operation allows unauthorized edits."
+    )
     item["manual_follow_up"] = "Review whether permitted field changes are enforced."
     result = interpret_mock(scan, context, payload, monkeypatch)
     assert result.interpretation.operation_interpretations[0].interpretation == WITHHELD_PROSE

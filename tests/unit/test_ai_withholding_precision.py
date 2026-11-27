@@ -210,7 +210,7 @@ def test_unsupported_assertions_and_continuations(prepared, text, code, field):
             "createUser",
             "createUser could allow unauthorized ownership assignments "
             "if ownership validation is insufficient.",
-            False,
+            True,
         ),
         ("createUser", "Verify whether ownership validation is enforced.", True),
         ("createUser", "The Mutation was reviewed from schema metadata, not executed.", True),
@@ -459,41 +459,17 @@ def test_prompt_remains_bounded_and_distinguishes_controls(prepared):
     _, context = prepared
     prompt = " ".join(build_system_prompt(context).split())
     assert len(prompt) < 8000
-    assert "business policy" in prompt and "malformed or dangerous inputs" in prompt
-    assert "non-sensitive" in prompt and "SAFE Mutation review is schema analysis" in prompt
+    assert "propose a plausible security hypothesis" in prompt
+    assert "non-destructive manual follow-up" in prompt
+    assert "Scope verified" in prompt
 
 
-def test_prompt_and_field_roles_prioritize_attributed_facts(prepared):
+def test_prompt_and_field_roles_use_actual_operation_facts(prepared):
     _, context = prepared
     prompt = " ".join(build_system_prompt(context).split())
-    hierarchy = [
-        "scoped deterministic Findings/execution observations",
-        "exactly attributed review candidates",
-        "schema structure/operation metadata",
-        "broader interest categories are secondary",
-    ]
-    assert [prompt.index(item) for item in hierarchy] == sorted(
-        prompt.index(item) for item in hierarchy
-    )
-    for guidance in (
-        "list_bounding_review: collection without an obvious schema quantity bound",
-        "not proven missing runtime controls",
-        "object_lookup_review: review intended object-access policy",
-        "ownership_control: supplied owner/user/tenant inputs",
-        "not absent or bypassable checks",
-        "recursive_graph_review: endpoint-scoped",
-        "Do not invent omitted cycle paths",
-        "who may act or access objects",
-        "value constraints/input validation",
-        "neutral apparent role",
-        "Zero discovered Mutations is not unexecuted discovered Mutations",
-        "Context/input-path truncation is not missing schema discovery",
-        "Categories do not establish runtime sensitivity",
-        "Zero attempts is not limited attempts",
-        "Declared types prove no returned instances/data",
-        "nested lists alone cannot attribute the candidate",
-    ):
-        assert guidance in prompt
+    assert "Start each interpretation with a supplied structural fact or outcome" in prompt
+    assert "declared inputs, return type, or matched review facts" in prompt
+    assert "Distinguish root lists from nested fields" in prompt
     schema = build_response_schema(context)
     fields = schema["$defs"]["AIOperationInterpretation"]
     assert set(fields["required"]) == {"operation", "interpretation", "manual_follow_up"}

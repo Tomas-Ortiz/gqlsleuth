@@ -364,8 +364,8 @@ def test_prompt_guidance_preserves_hard_reference_and_coverage_gates(factual):
     _, context = factual
     prompt = build_system_prompt(context)
     assert "operations[].operation" in prompt and "security_facts[].security_fact_ref" in prompt
-    assert "If security_facts is empty" in prompt
-    assert "EVERY supplied operations[] item" in prompt
+    assert "cite only supplied IDs" in prompt
+    assert "Analyze EVERY supplied operation exactly once" in prompt
     assert "identifier lookup alone does not establish user ownership" in prompt
     assert MAX_AI_ATTEMPTS == 10
     bad = security_answer_fields(context)

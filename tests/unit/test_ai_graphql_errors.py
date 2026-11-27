@@ -37,49 +37,25 @@ def response(context, text):
 
 
 @pytest.mark.parametrize(
-    "outcome",
+    "text,code",
     [
-        "GraphQL error",
-        "GraphQL errors",
-        "A GraphQL error",
-        "The GraphQL error",
-        "The GraphQL errors",
-        "The operation returned a GraphQL error",
-        "The operation returned GraphQL errors",
-        "GRAPHQL_ERROR",
+        ("The GraphQL errors indicate a misconfiguration.", "unsupported_outcome_inference"),
+        (
+            "GRAPHQL_ERROR. This confirms an authorization weakness.",
+            "unsupported_outcome_inference",
+        ),
+        ("The GraphQL error could reflect rate limiting.", None),
+        (
+            "The operation returned a GraphQL error. This could reflect an input validation issue.",
+            None,
+        ),
+        ("GraphQL errors may indicate a confirmed security risk.", "unsupported_review_conclusion"),
     ],
 )
-@pytest.mark.parametrize("link", [" may indicate", ". This could reflect"])
-def test_singular_plural_same_and_adjacent_sentence_cause_rejected(context, outcome, link):
-    text = outcome + link + " a misconfiguration."
+def test_distinguish_possible_graphql_error_causes_from_verified_claims(context, text, code):
     typed = validate_interpretation(response(context, text), context)
     warnings = collect_interpretation_quality_warnings(typed, context)
-    assert "unsupported_outcome_inference" in warnings
-
-
-@pytest.mark.parametrize(
-    "claim",
-    [
-        "may indicate a misconfiguration",
-        "might indicate data exposure",
-        "could indicate data exposure",
-        "suggest an authorization weakness",
-        "may suggest an authentication weakness",
-        "could suggest missing validation",
-        "may reflect insufficient input validation",
-        "could reflect rate limiting",
-        "possibly indicate an access-control weakness",
-        "potentially indicate security-control enforcement",
-        "may indicate a vulnerability",
-        "may indicate a confirmed security risk",
-        "may not indicate actual security issues but could suggest misconfigurations "
-        "or internal data exposure",
-    ],
-)
-def test_speculation_does_not_authorize_error_cause_or_risk(context, claim):
-    typed = validate_interpretation(response(context, "The GraphQL errors " + claim + "."), context)
-    warnings = collect_interpretation_quality_warnings(typed, context)
-    assert "unsupported_outcome_inference" in warnings
+    assert warnings == ((code,) if code else ())
 
 
 @pytest.mark.parametrize(

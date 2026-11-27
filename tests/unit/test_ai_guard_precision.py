@@ -160,13 +160,7 @@ def test_qualified_and_generic_descriptions_are_preserved(prepared, name, text):
         ),
         (
             "createUser",
-            "createUser could allow unauthorized account creation.",
-            "unsupported_review_conclusion",
-        ),
-        (
-            "createUser",
-            "createUser could allow unauthorized account creation if ownership validation "
-            "is insufficient.",
+            "createUser allows unauthorized account creation.",
             "unsupported_review_conclusion",
         ),
         (
@@ -208,6 +202,12 @@ def test_qualified_and_generic_descriptions_are_preserved(prepared, name, text):
         (
             "user",
             "The Query returned private data to an unauthorized caller.",
+            "unsupported_review_conclusion",
+        ),
+        (
+            "user",
+            "The ID argument may merit an authorization review, "
+            "and the response returned private data.",
             "unsupported_review_conclusion",
         ),
         (
@@ -301,13 +301,13 @@ def test_truncated_input_inventory_does_not_prove_absence(prepared):
     assert filtered.model_dump(mode="json") == payload
 
 
-def test_qualified_role_must_match_referenced_operation(phase_ten_scan):
+def test_declared_return_type_must_match_referenced_operation(phase_ten_scan):
     scan, _ = phase_ten_scan(
         "type Query { country(code: ID!): Country } type Country { code: ID }",
         mode=ScanMode.SAFE,
     )
     context = build_ai_context(scan)
-    payload = payload_for(context, "country", "The schema suggests this Query returns user data.")
+    payload = payload_for(context, "country", "The country Query returns a User object.")
     _, warnings, decisions = enforce(context, payload)
     assert "unsupported_review_conclusion" in warnings
     assert len(decisions) == 1

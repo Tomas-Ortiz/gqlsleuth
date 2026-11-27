@@ -494,5 +494,4 @@ def test_whole_scan_prompt_keeps_ordinary_totals_scoped(whole):
     assert any(f.capability == "file_upload" for f in context.security_facts)
     prompt = build_system_prompt(context)
     assert "ordinary totals exclude specialized probes" in prompt
-    assert "subscription ACK or timeout does not establish authorization" in prompt
-    assert "No proven causality" in prompt
+    assert "Scope verified claims to their cited evidence" in " ".join(prompt.split())

@@ -34,26 +34,14 @@ def response(context, text, name="createUser"):
     "text",
     [
         "The operation may not have authorization controls.",
-        "The operation might not have authorization controls.",
         "The mutation might lack input validation.",
-        "The mutation may lack input validation.",
-        "The query may be missing authorization controls.",
-        "The query could be missing input validation.",
-        "The operation could lack rate limiting.",
-        "The operation might lack rate limiting.",
-        "The endpoint may not enforce authorization.",
-        "The operation might not enforce input validation.",
-        "The operation may not have explicit data exposure controls.",
-        "System diagnostics and me queries may not have explicit data exposure controls.",
-        "This operation is authentication-related. "
-        "It may not have adequate authentication controls.",
+        "The endpoint could be missing rate limits.",
     ],
 )
-def test_modal_absence_requires_evidence(context, text):
+def test_tentative_control_weakness_is_advisory(context, text):
     assert not next(o for o in context.operations if o.name == "createUser").attempted
     typed = validate_interpretation(response(context, text), context)
-    warnings = collect_interpretation_quality_warnings(typed, context)
-    assert "unsupported_control_claim" in warnings
+    assert collect_interpretation_quality_warnings(typed, context) == ()
 
 
 @pytest.mark.parametrize(
@@ -97,32 +85,19 @@ def test_calibrated_review_and_evidence_limitations_remain_valid(context, text):
 
 
 @pytest.mark.parametrize(
-    "text",
+    "text,warning",
     [
-        "This query has potential for data exposure.",
-        "This query may expose excessive data.",
-        "This operation may allow unauthorized access.",
-        "This operation may permit authentication bypass.",
-        "This operation may permit injection.",
-        "This operation may cause denial of service.",
-        "This object lookup may permit unauthorized object access.",
-        "This operation may expose sensitive data.",
-        "This mutation may permit unauthorized modification.",
-        "This query creates a data-exposure risk.",
-        "Large amounts of data may be returned.",
-        "Authorization is weak.",
-        "The items query is flagged for list bounding review "
-        "due to its potential for data exposure.",
-        "createUser may allow unauthorized access.",
-        "uploadPaste may allow unauthorized data storage.",
-        "This query is flagged for list-bounding review. It may expose excessive data.",
-        "This mutation is marked for authorization review. It may allow unauthorized access.",
+        ("This object lookup may permit unauthorized object access.", None),
+        ("This query has potential for data exposure.", None),
+        ("This mutation is marked for review. It may allow unauthorized access.", None),
+        ("Authorization is weak.", "unsupported_review_conclusion"),
     ],
 )
-def test_review_metadata_is_not_a_risk_rationale(context, text):
+def test_review_metadata_supports_hypotheses_not_observations(context, text, warning):
     typed = validate_interpretation(response(context, text), context)
-    warnings = collect_interpretation_quality_warnings(typed, context)
-    assert "unsupported_review_conclusion" in warnings
+    assert collect_interpretation_quality_warnings(typed, context) == (
+        (warning,) if warning else ()
+    )
 
 
 @pytest.mark.parametrize(
@@ -139,8 +114,6 @@ def test_review_metadata_is_not_a_risk_rationale(context, text):
         "The operation stores uploaded files.",
         "The operation handles tokens_and_sessions.",
         "The operation handles user_management and secrets_and_credentials.",
-        "The query may expose read_only_business_data.",
-        "Me query may expose user tokens or sessions.",
         "The operation appears related to authentication. It returns session tokens.",
     ],
 )
@@ -171,10 +144,13 @@ def test_explicit_scoped_finding_can_support_object_access(context):
     context, payload = fact_response(
         context, fact, "The tested object probe recorded unauthorized object access."
     )
-    assert validate_interpretation(payload, context).summary_interpretation
-    # The same fact cannot justify arbitrary content or risk for another subject.
+    assert (
+        collect_interpretation_quality_warnings(validate_interpretation(payload, context), context)
+        == ()
+    )
+    # The same fact cannot justify a categorical claim about another subject.
     for text in (
-        "This mutation may allow unauthorized access.",
+        "This mutation allows unauthorized access.",
         "The query returns session tokens.",
     ):
         _, payload = fact_response(context, fact, text)
@@ -204,9 +180,9 @@ def test_actual_sdl_observation_not_schema_name_supports_scoped_content(context,
     "text",
     [
         "The supplied facts might not establish whether input validation is enforced. "
-        "The mutation may lack input validation.",
+        "The mutation lacks input validation.",
         "Manual review should determine whether authorization exists, but the operation "
-        "may not have authorization controls.",
+        "does not have authorization controls.",
     ],
 )
 def test_evidence_limitation_does_not_exempt_appended_assertion(context, text):

@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from gqlsleuth.ai.models import AIInterpretation
 
 
-def prose_clauses(text: str, *, keep_separators: bool = False) -> tuple[str, ...]:
+def prose_clauses(text: str) -> tuple[str, ...]:
     """Separate sentences and coordinated finite assertions, not arbitrary English clauses.
 
     Keep dotted input paths and conjunctions inside noun phrases intact. A new finite
@@ -16,12 +16,13 @@ def prose_clauses(text: str, *, keep_separators: bool = False) -> tuple[str, ...
     boundary = (
         r"[!?](?=\s|$)|[;\n]|\.(?!\w)|\b(?:but|however|yet)\b|"
         r",?\s+and\s+(?=(?:note\s+that\b|"
-        r"(?:(?:(?:the|this|that|these|those)\s+\w+|"
+        r"(?:(?:(?:the|this|that|these|those|its)\s+\w+|"
         r"[_A-Za-z]\w*(?:\s+(?:validation|controls?|checks?))?)\s+)?"
-        r"(?:actually\s+)?(?:returns?|retrieves?|accepts?|has|have|lacks?|"
-        r"allows?|permits?|prevents?|was|were|is|are|does|do|executed|succeeded)\b))"
+        r"(?:(?:actually|successfully)\s+)?(?:returns?|returned|retrieves?|accepts?|has|have|lacks?|"
+        r"allows?|permits?|prevents?|bypass(?:es|ed)?|was|were|is|are|does|do|executed|succeeded|"
+        r"proves?|confirmed|demonstrated)\b))"
     )
-    return tuple(re.split(f"({boundary})" if keep_separators else boundary, text, flags=re.I))
+    return tuple(re.split(boundary, text, flags=re.I))
 
 
 def prose_entries(

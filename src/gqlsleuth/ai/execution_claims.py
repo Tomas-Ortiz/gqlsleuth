@@ -14,6 +14,7 @@ from gqlsleuth.ai.prose_entries import prose_entries
 _ASSERTION = re.compile(
     r"\b(?P<graphql_error>graphql[_ ]errors?)\b"
     r"|\b(?P<http_error>http[_ ]error)\b"
+    r"|\bHTTP\s+(?:status(?:\s+code)?\s+)?(?P<http_status>[1-5]\d{2})\b"
     r"|\b(?P<network_failure>network[_ ]failure)\b"
     r"|\b(?P<invalid_response>invalid[_ ]response)\b"
     r"|\b(?P<safety>skipped_safety|blocked_safety)\b"
@@ -37,7 +38,7 @@ _NON_EXECUTION = re.compile(
 )
 _NON_ASSERTION = re.compile(
     r"\b(?:if|whether|should|must|cannot|can't)\b"
-    r"|\b(?:does not|do not)\s+(?:establish|prove|mean|indicate|imply|show)\b"
+    r"|\b(?:does not|do not)\s+(?:establish|prove|mean|indicate|imply|show|confirm)\b"
     r"|\bno overall security assurance can be inferred\b"
     r"|^\s*(?:manually\s+)?(?:review|verify|check|assess|inspect)\b",
     re.IGNORECASE,
@@ -286,9 +287,18 @@ def validate_execution_claims(interpretation: AIInterpretation, context: AIConte
                 ):
                     raise AIValidationError("facts", "unsupported_execution_claim")
                 if scope:
-                    supported = all(_operation_supports(o, state) != negated for o in scope)
+                    if state == "http_status":
+                        code = int(assertion[state])
+                        supported = all(
+                            (o.attempted and o.http_status == code) != negated for o in scope
+                        )
+                    else:
+                        supported = all(_operation_supports(o, state) != negated for o in scope)
                 else:
                     assert kind is not None
+                    if state == "http_status":
+                        # The context has no aggregate HTTP-code totals.
+                        continue
                     count = _count(context, kind, state)
                     numbers = tuple(_NUMBER.finditer(prefix))
                     if not numbers:

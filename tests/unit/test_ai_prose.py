@@ -143,7 +143,7 @@ def test_schema_descriptions_steer_concise_grounded_prose_without_changing_bound
         assert description["maxLength"] == maximum
         assert guidance in description["description"]
     prompt = build_system_prompt(context)
-    assert "Do not repeat disclaimers" in prompt
+    assert "Mark uncertainty where it matters" in prompt
     assert "180-350 characters total" in prompt
 
 

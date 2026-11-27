@@ -69,7 +69,7 @@ def answer(context):
             "items",
             "Its success may suggest that authentication controls are in place, "
             "though further review is needed.",
-            "unsupported_outcome_inference",
+            None,
         ),
         ("profile", "INDETERMINATE proves abuse prevention.", "unsupported_outcome_inference"),
         (
@@ -81,36 +81,38 @@ def answer(context):
             "profile",
             "The query returned a GraphQL error, indicating potential issues with query "
             "structure or data access.",
-            "unsupported_outcome_inference",
+            None,
         ),
         (
             "profile",
             "Its failure may suggest underlying system issues requiring manual review.",
-            "unsupported_outcome_inference",
+            None,
         ),
         (
             "items",
             "Its success may suggest no immediate security concerns.",
-            "unsupported_outcome_inference",
+            None,
         ),
         (
             "items",
             "The query was successful, indicating it may be used for auditing purposes.",
-            "unsupported_outcome_inference",
+            None,
         ),
         (
             "items",
             "Its categories suggest it could be a high-risk operation.",
-            "unsupported_review_conclusion",
+            None,
         ),
         (
             "items",
             "Its categories suggest it could be a low-risk operation.",
-            "unsupported_review_conclusion",
+            None,
         ),
     ],
 )
-def test_ordinary_outcome_cannot_establish_cause_control_or_risk(completed, name, text, code):
+def test_ordinary_outcome_can_motivate_hypotheses_without_establishing_facts(
+    completed, name, text, code
+):
     context = build_ai_context(completed)
     assert context.counts["query_graphql_error"] == context.counts["query_http_error"] == 1
     payload = answer(context)
@@ -118,7 +120,10 @@ def test_ordinary_outcome_cannot_establish_cause_control_or_risk(completed, name
     set_operations(payload, [{"operation": operation.operation, "interpretation": text}])
     typed = validate_interpretation(json.dumps(payload), context)
     warnings = collect_interpretation_quality_warnings(typed, context)
-    assert code in warnings
+    if code is None:
+        assert warnings == ()
+    else:
+        assert code in warnings
     assert text not in str(warnings)
 
 
@@ -350,13 +355,13 @@ def test_grounding_failure_is_nonfatal_after_bounded_regeneration(completed):
     "text",
     [
         "GraphQL error occurred. This indicates authentication enforcement.",
-        "The request failed. This may indicate authorization controls blocked it.",
+        "The request failed. This indicates authorization controls blocked it.",
         "The operation returned an error. This suggests input validation rejected the request.",
         "The request succeeded. This indicates access controls are functioning.",
         "The failure was likely caused by authorization controls.",
         "The successful response indicates access control is functioning.",
         "The GraphQL error occurred because rate limiting blocked the operation.",
-        "The query returned a GraphQL error. This may indicate an issue with query structure "
+        "The query returned a GraphQL error. This indicates an issue with query structure "
         "or data access.",
         "The query returned a GraphQL error, indicating an issue with query structure "
         "or data access.",

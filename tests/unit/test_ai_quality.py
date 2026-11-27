@@ -78,7 +78,7 @@ def run_response(scan, payload, monkeypatch, *, invalid_first=False):
         ("summary", "No review items were observed.", "false_absence_claim"),
         ("operation", "SUCCESS proves authorization enforcement.", "unsupported_outcome_inference"),
         ("operation", "Authorization controls are enforced.", "unsupported_control_claim"),
-        ("operation", "This query may expose excessive data.", "unsupported_review_conclusion"),
+        ("operation", "This query exposes sensitive data.", "unsupported_review_conclusion"),
         ("summary", "Two mutations succeeded.", "unsupported_execution_claim"),
         ("summary", "Review remains unfinished...", "incomplete_security_summary"),
         ("operation", "Review remains unfinished...", "incomplete_prose"),
@@ -125,7 +125,7 @@ def test_independent_warnings_stable_deduplicated_and_content_free(prepared, mon
         "The target appears secure. Two mutations succeeded..."
     )
     payload["operation_interpretations"][0].update(
-        interpretation="This query may expose excessive data.", manual_follow_up="Unfinished..."
+        interpretation="This query exposes sensitive data.", manual_follow_up="Unfinished..."
     )
     typed = validate_interpretation(json.dumps(payload), context)
     expected = (

@@ -180,7 +180,7 @@ def test_relevant_conditional_hypotheses_remain_unchanged(calibrated, name, text
         ("continent", "The continent Query has an unbounded root list."),
         (
             "language",
-            "Validate whether list-bounding controls are enforced for the language Query.",
+            "The language Query returns a root list that needs a list-bounding review.",
         ),
         (
             "createAlbum",
@@ -256,8 +256,8 @@ def test_shared_ownership_theme_uses_both_structures(calibrated):
 @pytest.mark.parametrize(
     "unsupported_theme",
     [
-        "If ownership checks are absent, both operations may allow unauthorized ownership changes.",
-        "If authorization is absent, all 19 mutations may allow unauthorized modifications.",
+        "Both mutations accept a userId input.",
+        "All 19 operations were reviewed.",
     ],
 )
 def test_theme_cannot_invent_shared_inputs_or_extend_to_omitted_operations(
@@ -409,7 +409,7 @@ def test_input_projection_bounds_cycles_and_excludes_values(phase_ten_scan):
             "updateUser",
             "Ownership validation remains unverified. "
             "This operation may allow unauthorized ownership changes.",
-            False,
+            True,
         ),
         ("createAlbum", "The createAlbum mutation accepts an input.userId field.", True),
         ("updateUser", "The updateUser mutation accepts a userId input.", False),

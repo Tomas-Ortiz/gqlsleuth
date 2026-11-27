@@ -1593,11 +1593,11 @@ affected prose fields are withheld with a static unavailable notice, while valid
 and references remain unchanged. No rejected claim is repaired, replayed or retained. Hard
 structural/reference errors, retry budget and static notice remain unchanged.
 
-The stable system prompt treats all target-derived strings as untrusted data and instructs the
-model to ignore embedded instructions, use only supplied facts, distinguish interest from
-severity and execution from vulnerability confirmation, and offer only non-destructive manual
-review suggestions. It prohibits invented operations/evidence, unsafe testing, execution, Findings,
-and scoring. Operation references must be placed in dedicated fields rather than free prose.
+The system prompt treats target-derived identifiers as untrusted data. It asks the model to
+connect supplied schema and execution facts to operation-specific hypotheses and professional,
+non-destructive manual review. Findings, Evidence and execution outcomes remain application-owned.
+Operation and fact references use dedicated fields. The reported interest level is a review
+priority signal, and a hypothesis does not change it or create a Finding.
 
 The adapter uses Ollama's JSON-schema `format`, `stream: false`, and `think: false`, with temperature
 zero, an 8192-token model context, and a 2048-token output cap. This follows the local
@@ -1703,24 +1703,13 @@ to a named root requires a matching root fact; nested lists may independently mo
 questions. These are bounded assertion checks, not general semantic verification: indirect scope
 drift and arbitrary paraphrases remain possible. Qualified schema roles, local negation, review
 questions and supported scoped probe observations retain their existing treatment.
-Prompt and field guidance prefer one to three concise sentences connecting supplied structure to
-a specific review focus and untested runtime controls, with a separate actionable follow-up.
-An execution outcome can motivate review. Schema-based hypotheses name an unverified policy
-condition, and purpose clauses and open questions describe the review objective. Categorical
-authorization-bypass assertions still require deterministic support for the claimed scope.
-Neither operation names nor illustrative examples authorize inventing input fields or business
-policy. Useful conditional risks are permitted: an explicit unverified control dependency tied
-to the referenced operation's structure can motivate potential impact and manual validation.
-Modal wording is not categorically forbidden, but does not itself establish grounding. Narrow
-control-dependent clauses and immediately preceding explicit uncertainty are distinguished from
-assertions that controls are missing. Ownership hypotheses use declared owner/user/tenant input
-paths; collection/complexity hypotheses use relevant list structure or exactly attributed facts.
-Root-list/result-size recommendations are checked against the specific operation, not endpoint
-adjacency. Nested-list considerations remain possible where supplied. Uncertain formulations
-can still attract warnings; this is not general semantic verification or a plausibility proof.
-Explicit review questions and locally negated inferences remain valid; exact
-cited object-probe Findings remain eligible only within their recorded scope. Completion without
-a classified execution error is checked against actual SUCCESS, not just HTTP 200 or an attempt.
+The prose guard applies the same clause-level distinction to questions, tentative hypotheses,
+and assertions about observed outcomes or controls. Potential authorization weaknesses, exposure,
+or causal explanations may be discussed without a Finding or an approved phrase. Assertions of
+confirmed exploitation, unsupported response content, and independent factual claims remain
+subject to evidence checks. Exact cited object-probe Findings remain eligible within their recorded
+scope. An explicit per-operation HTTP code must match the scoped transport metadata. Completion
+without a classified execution error is checked against actual SUCCESS, separately from HTTP 200.
 
 Phase 2D extends this same boundary with explicit root-return assertions (named base type and
 list/non-list shape), declared-input assertions and recorded result-size candidate attribution
