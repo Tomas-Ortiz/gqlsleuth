@@ -1705,6 +1705,9 @@ drift and arbitrary paraphrases remain possible. Qualified schema roles, local n
 questions and supported scoped probe observations retain their existing treatment.
 Prompt and field guidance prefer one to three concise sentences connecting supplied structure to
 a specific review focus and untested runtime controls, with a separate actionable follow-up.
+An execution outcome can motivate review. Schema-based hypotheses name an unverified policy
+condition, and purpose clauses and open questions describe the review objective. Categorical
+authorization-bypass assertions still require deterministic support for the claimed scope.
 Neither operation names nor illustrative examples authorize inventing input fields or business
 policy. Useful conditional risks are permitted: an explicit unverified control dependency tied
 to the referenced operation's structure can motivate potential impact and manual validation.

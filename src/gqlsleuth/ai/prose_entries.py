@@ -6,25 +6,22 @@ from collections.abc import Iterator
 from gqlsleuth.ai.models import AIInterpretation
 
 
-def prose_clauses(text: str) -> tuple[str, ...]:
+def prose_clauses(text: str, *, keep_separators: bool = False) -> tuple[str, ...]:
     """Separate sentences and coordinated finite assertions, not arbitrary English clauses.
 
     Keep dotted input paths and conjunctions inside noun phrases intact. A new finite
     assertion after 'and' cannot borrow a preceding review-question/conditional exemption.
     This is only a validator view; model text is never rewritten.
     """
-    return tuple(
-        re.split(
-            r"[!?](?=\s|$)|[;\n]|\.(?!\w)|\b(?:but|however|yet)\b|"
-            r",?\s+and\s+(?=(?:note\s+that\b|"
-            r"(?:(?:(?:the|this|that|these|those)\s+\w+|"
-            r"[_A-Za-z]\w*(?:\s+(?:validation|controls?|checks?))?)\s+)?"
-            r"(?:actually\s+)?(?:returns?|retrieves?|accepts?|has|have|lacks?|"
-            r"allows?|permits?|prevents?|was|were|is|are|does|do|executed|succeeded)\b))",
-            text,
-            flags=re.I,
-        )
+    boundary = (
+        r"[!?](?=\s|$)|[;\n]|\.(?!\w)|\b(?:but|however|yet)\b|"
+        r",?\s+and\s+(?=(?:note\s+that\b|"
+        r"(?:(?:(?:the|this|that|these|those)\s+\w+|"
+        r"[_A-Za-z]\w*(?:\s+(?:validation|controls?|checks?))?)\s+)?"
+        r"(?:actually\s+)?(?:returns?|retrieves?|accepts?|has|have|lacks?|"
+        r"allows?|permits?|prevents?|was|were|is|are|does|do|executed|succeeded)\b))"
     )
+    return tuple(re.split(f"({boundary})" if keep_separators else boundary, text, flags=re.I))
 
 
 def prose_entries(
