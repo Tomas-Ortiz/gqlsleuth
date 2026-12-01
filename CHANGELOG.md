@@ -4,7 +4,14 @@ User-visible changes are recorded here. A prepared release entry does not imply 
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-11-30
+
 ### Changed
+
+- Simplified the advisory AI prompt and grounding rules so schema- and execution-based security
+  hypotheses can survive without confirmed Findings. Exact operation coverage, fact references,
+  recorded execution and HTTP status, and checks for fabricated response values and unsupported
+  confirmed exploitation continue to govern field-level withholding.
 
 - Interactive ACTIVE scans now present generic Mutation selection first, followed by Query-Shape
   and Query-Depth selection. Each capability retains its independent default-NO confirmation,
@@ -148,6 +155,15 @@ User-visible changes are recorded here. A prepared release entry does not imply 
   exposing rejected model text.
 - ACTIVE preparation supports graphql-core 3.3's immutable AST nodes while retaining 3.2
   compatibility, including alias multiplicity and shared authorization/depth transformations.
+- Target URL validation now rejects inputs HTTPX cannot use before scanning starts. Response-size
+  limits apply across redirect hops, and required GraphQL input generation has bounded expansion.
+- Rate-limit and abuse review requires a meaningful baseline before proceeding with the selected
+  checks.
+
+### Documentation
+
+- Documented PyPI installation and upgrade, and added guidance for CPU-only Ollama inference in
+  virtual machines, including VirtualBox GPU limitations and the `ollama ps` diagnostic.
 
 ## [1.0.0] - 2026-09-28
 

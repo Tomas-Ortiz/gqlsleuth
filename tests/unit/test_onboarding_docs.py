@@ -14,7 +14,9 @@ def test_onboarding_and_privacy_contract():
     assert "AI is optional" in readme
     assert "completed scan exits 0" in readme
     assert not re.search(r"\bPhase\s+\d+", readme)
-    assert not re.search(r"pip install gqlsleuth(?:\s|$)", readme)
+    installation = readme.split("## Installation", 1)[1].split("## Quick Start", 1)[0]
+    assert "\npip install gqlsleuth\n" in installation
+    assert "pip install --upgrade gqlsleuth" in installation
     for relative in ("SECURITY.md", "CHANGELOG.md", "docs/RELEASING.md", "examples/README.md"):
         assert f"]({relative})" in readme
         assert (root / relative).is_file()

@@ -7,7 +7,8 @@ Queries and review evidence-backed results.
 **SAFE is the default.** ACTIVE capabilities require explicit entry, scoped inputs/selection
 and separate confirmation. Optional local AI explains retained facts; it does not control testing.
 
-Current release candidate: **1.0.0 (Beta)**. This candidate has not been published.
+This checkout prepares **GQLSleuth 1.1.0 (Beta)**. Version `1.0.0` was published on
+September 29, 2026. [PyPI release history](https://pypi.org/project/gqlsleuth/#history).
 
 > Use only against systems you are explicitly authorized to assess. Even read-only requests
 > reach the target application. ACTIVE Mutations may change state; assess their impact before
@@ -28,12 +29,9 @@ Start with [Installation](#installation), [Quick Start](#quick-start), or the
 
 ## Installation
 
-### Installed users: use a local wheel
+### Install from PyPI
 
-Python **>=3.13** is required; the current validation matrix uses Python 3.13.
-Public PyPI installation is **not currently documented as available**. Obtain a wheel from a
-trusted maintainer build, or build it from the source checkout below with `uv build`.
-The current artifact is `dist/gqlsleuth-1.0.0-py3-none-any.whl`.
+Python **3.13 or later** is required. The current validation matrix uses Python 3.13.
 
 Create an environment in the directory where you want to work:
 
@@ -53,16 +51,30 @@ Or in a **POSIX shell**:
 source .venv/bin/activate
 ```
 
-Install the local artifact, replacing this relative path with your wheel's location:
+Install and check the latest published release from PyPI.
 
 ```bash
-python -m pip install ./dist/gqlsleuth-1.0.0-py3-none-any.whl
+pip install gqlsleuth
 gqlsleuth --help
 gqlsleuth version
 ```
 
+To upgrade an existing installation in the active environment, run
+`pip install --upgrade gqlsleuth`. PyPI installs resolve published versions. Use a local
+wheel to try the version in this checkout before publication.
+
+### Install a local wheel
+
+Obtain a wheel from a trusted maintainer build or run `uv build` from the source checkout.
+Adjust the path to match your wheel's location.
+
+```bash
+python -m pip install ./dist/gqlsleuth-1.1.0-py3-none-any.whl
+gqlsleuth version
+```
+
 If PowerShell activation is restricted, invoke the environment's Python/launcher directly,
-for example `.\.venv\Scripts\python.exe -m pip install .\dist\gqlsleuth-1.0.0-py3-none-any.whl`.
+for example `.\.venv\Scripts\python.exe -m pip install .\dist\gqlsleuth-1.1.0-py3-none-any.whl`.
 Do not change system execution policy just for this installation.
 
 Installed users run **`gqlsleuth` directly**. `python -m gqlsleuth` is also supported.

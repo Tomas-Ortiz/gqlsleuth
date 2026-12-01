@@ -1,9 +1,9 @@
 # Release procedure
 
 This checklist governs release preparation and the separately gated PyPI publishing workflow.
-Preparing a release candidate does not publish it. PyPI project-name availability and publication
-rights must be checked
-separately when publication is planned; do not assume `pip install gqlsleuth` is available.
+Version `1.0.0` was published to PyPI on September 29, 2026. `pip install gqlsleuth` resolves
+a published version. Before publishing a new version, confirm that the maintainer still has
+publication rights and that the intended version is available. [PyPI release history](https://pypi.org/project/gqlsleuth/#history).
 
 ## Version authority
 
@@ -71,7 +71,7 @@ for inspection. The source archive includes this checklist, the changelog and re
 `.github/workflows/release.yml` runs only when a GitHub Release is **published**. Ordinary pushes,
 pull requests and tag pushes alone do not publish packages. Publishing the GitHub Release is an
 explicit publication action; do it only after approval and passing Ubuntu/Windows CI on the exact
-release commit. The release tag must be `v` followed by `[project].version` (initially `v1.0.0`).
+release commit. The release tag must be `v` followed by `[project].version` (for example, `v1.1.0`).
 
 Create the GitHub environment **`pypi`** and configure its approval/protection rules before use.
 Configure the PyPI Trusted Publisher with these exact values:
@@ -84,11 +84,10 @@ Configure the PyPI Trusted Publisher with these exact values:
 | Workflow filename | `release.yml` |
 | Environment | `pypi` |
 
-The environment name must match on GitHub and PyPI. For the first publication, if the project
-does not exist, use a [pending trusted publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/).
-This does not reserve the package name or guarantee publication rights. No long-lived PyPI token,
-username or password is required; [Trusted Publishing](https://docs.pypi.org/trusted-publishers/using-a-publisher/)
-uses GitHub's OIDC identity. Configuring these services remains a maintainer action.
+The environment name must match on GitHub and PyPI. Verify the configuration in the existing
+PyPI project's publishing settings and add the publisher there if needed. Trusted Publishing uses
+GitHub's OIDC identity without a long-lived PyPI token. Configuring these services remains a
+maintainer action. [PyPI Trusted Publishers](https://docs.pypi.org/trusted-publishers/adding-a-publisher/).
 
 The Ubuntu build job checks out the release event's commit, checks tag/project identity and runs
 the existing artifact gate with Python 3.13 and uv. It stages that gate's exact wheel and sdist
@@ -108,7 +107,7 @@ jobs on that exact commit before publishing its GitHub Release.
 1. Confirm a clean working tree, intended source revision and passing source/artifact CI jobs on
    both operating systems. Review unresolved release-readiness items.
 2. Run the validation above; review wheel metadata, contents and the installed smoke output.
-3. Confirm metadata/package/CLI versions agree. Check package ownership/name availability and
+3. Confirm metadata/package/CLI versions agree. Check publication rights and version availability and
    the chosen publishing process separately; do not create credentials as part of validation.
 4. When release criteria pass, move relevant `[Unreleased]` changes into a dated release entry.
 5. Set the intended release version in the single authority described above; regenerate metadata.
@@ -122,8 +121,8 @@ jobs on that exact commit before publishing its GitHub Release.
    GitHub Release for the reviewed tag. The workflow validates fresh artifacts from that commit
    and publishes those exact files to PyPI after the `pypi` environment's protection rules pass.
 9. After publication, resolve/install the public version into a fresh environment and repeat the
-   offline CLI/resource/report smoke. Verify the published version and hashes, then update user
-   installation documentation to describe commands that actually work.
+   offline CLI/resource/report smoke. Verify the published version and hashes before updating any
+   release-specific installation references.
 
 Runtime lower bounds remain intentional and unchanged. The lockfile governs repository testing;
 the separate artifact gate exercises normal resolution of public package constraints. It must
