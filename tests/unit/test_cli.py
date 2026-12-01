@@ -1,5 +1,7 @@
 """Tests for stable CLI behavior and Phase 9 workflow delegation."""
 
+from importlib.metadata import version
+
 import pytest
 from typer.testing import CliRunner
 
@@ -91,14 +93,20 @@ def scan_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ScanMode]]:
             detections=(detection,),
             confirmation_evidence=(),
         )
+        introspection_response = response.model_copy(
+            update={
+                "status_code": 200,
+                "body": b'{"data":{"__schema":{"queryType":{"name":"Query"}}}}',
+            },
+        )
         introspection = EndpointIntrospectionResult(
             endpoint=candidate_url,
             status=IntrospectionStatus.ENABLED,
-            minimal_response=response,
+            minimal_response=introspection_response,
             minimal_error_type=None,
             minimal_error_message=None,
             full_retrieval_attempted=True,
-            full_response=response,
+            full_response=introspection_response,
             full_error_type=None,
             full_error_message=None,
             reason="Full introspection response was retrieved.",
@@ -253,7 +261,43 @@ def test_version_command_reports_package_version() -> None:
     result = runner.invoke(app, ["version"])
 
     assert result.exit_code == 0
-    assert result.stdout.strip() == f"GQLSleuth {__version__}"
+    assert plain_cli_output(result.stdout).strip().splitlines()[-1] == f"GQLSleuth {__version__}"
+
+
+@pytest.mark.parametrize(
+    "arguments,exit_code",
+    [
+        ([], 2),
+        (["--help"], 0),
+        (["-h"], 0),
+        (["version"], 0),
+        (["version", "--help"], 0),
+        (["version", "-h"], 0),
+        (["scan"], 2),
+        (["scan", "--help"], 0),
+        (["scan", "-h"], 0),
+        (["scan", "https://example.com"], 0),
+        (["unknown-command"], 2),
+    ],
+)
+def test_all_cli_paths_begin_with_one_installed_product_header(monkeypatch, arguments, exit_code):
+    renders = []
+    original = cli_module.render_scan_header
+
+    def render(console, installed_version):
+        renders.append(installed_version)
+        original(console, installed_version)
+
+    monkeypatch.setattr(cli_module, "render_scan_header", render)
+    result = runner.invoke(app, arguments)
+    assert result.exit_code == exit_code
+    installed_version = version("gqlsleuth")
+    assert renders == [installed_version]
+    output = plain_cli_output(result.output)
+    assert output.count("Author: Tomás Ortiz") == 1
+    assert f"GQLSleuth {installed_version}" in output.split("Author:", 1)[0]
+    if "Usage:" in output:
+        assert output.index("Author:") < output.index("Usage:")
 
 
 def test_scan_command_runs_safe_execution_workflow() -> None:
@@ -267,11 +311,11 @@ def test_scan_command_runs_safe_execution_workflow() -> None:
     assert "GraphQL endpoints 1 confirmed / probable" in output
     assert "Introspection ENABLED: 1" in output
     assert "Queries 2 Mutations 1 Subscriptions 0" in output
-    assert "Manual Review" in output and "resetPassword" in output
+    assert "PRIORITIZED REVIEW" in output and "resetPassword" in output
     assert "HIGH review interest" in output
     assert "query { exportUsers }" not in output
-    assert "Deterministic test terminology" not in output
-    assert "Query Execution SUCCESS 1" in output
+    assert "Deterministic test terminology" in output
+    assert "QUERY EXECUTION SUCCESS 1" in output
     assert "not vulnerability severity" in output
     assert target in output
     assert "Mode: SAFE" in output
@@ -284,11 +328,13 @@ def test_verbose_retains_detailed_technical_output(flag):
     assert result.exit_code == 0
     assert "Query root Query" in output
     assert "Mutation root Mutation" in output
-    assert "Mutation resetPassword" in output
-    assert "Interest score 6" in output
+    assert "Mutation: resetPassword" in output
+    assert "Interest score 6" not in output
+    assert "Review interest HIGH INTEREST" in output
     assert "Deterministic test terminology." in output
-    assert "query { exportUsers }" in output
-    assert "HTTP status 404" in output
+    assert "query { exportUsers }" not in output
+    assert "exportUsers SUCCESS 404" in output
+    assert "canonical JSON report" in output
 
 
 def test_scan_command_requires_a_target() -> None:
@@ -323,8 +369,8 @@ def test_scan_accepts_active_and_retains_safe_query_execution_before_previews() 
 
     assert result.exit_code == 0
     assert "Mode: ACTIVE" in output
-    assert "Query Execution SUCCESS 1" in output
-    assert "Active Mutation candidates:" in output
+    assert "QUERY EXECUTION SUCCESS 1" in output
+    assert "ACTIVE MUTATION CANDIDATES:" in output
     assert "not vulnerability severity" in output
 
 

@@ -15,9 +15,9 @@ from rich.console import Console
 from rich.style import Style
 from rich.table import Table
 
-from fixtures.ai_response import security_answer_fields
+from fixtures.ai_response import reference_items, security_answer_fields, set_operations
 from gqlsleuth.ai.context import build_ai_context, serialize_context
-from gqlsleuth.ai.models import AIAnalysisStatus, AIInterpretationResult
+from gqlsleuth.ai.models import AIAnalysisStatus, AIInterpretationResult, AIReferenceProjection
 from gqlsleuth.ai.prompt import execution_summary, validate_interpretation
 from gqlsleuth.application.active_execution import (
     execute_selected_mutations,
@@ -27,6 +27,7 @@ from gqlsleuth.application.safe_execution import execute_generated_queries
 from gqlsleuth.domain.analysis import InterestPriority
 from gqlsleuth.infrastructure.http import HttpClient
 from gqlsleuth.infrastructure.ollama import OllamaClient
+from gqlsleuth.presentation.completed import render_completed_assessment
 from gqlsleuth.presentation.console import (
     CONSOLE_THEME,
     render_active_execution,
@@ -137,7 +138,38 @@ def test_priority_terms_do_not_match_substrings_or_interpret_markup():
     assert all(span.style != "bold" for span in styled.spans)
 
 
-@pytest.mark.parametrize("title", ["Active Mutation candidates:", "Selected Mutations:"])
+@pytest.mark.parametrize(
+    "renderer,which",
+    [
+        (render_completed_assessment, 1),
+        (render_active_execution, 1),
+        (render_scan, 0),
+    ],
+)
+def test_execution_status_segments_share_semantics(execution_views, renderer, which):
+    console = Console(file=StringIO(), theme=CONSOLE_THEME, force_terminal=True, width=120)
+    segments = []
+
+    def collect(*objects, **kwargs):
+        for value in objects:
+            if not isinstance(value, str):
+                segments.extend(console.render(value))
+
+    console.print = collect
+    if renderer is render_scan:
+        renderer(console, execution_views[which], verbose=True)
+    else:
+        renderer(console, execution_views[which])
+    for word, color in (("SUCCESS", "green"), ("GRAPHQL_ERROR", "yellow")):
+        matches = [s for s in segments if s.text.strip() == word]
+        assert matches and all(s.style.color.name == color for s in matches)
+    if renderer is not render_active_execution:
+        for word, color in (("NETWORK_FAILURE", "red"), ("SKIPPED_SAFETY", "magenta")):
+            matches = [s for s in segments if s.text.strip() == word]
+            assert matches and all(s.style.color.name == color for s in matches)
+
+
+@pytest.mark.parametrize("title", ["Active Mutation candidates:", "SELECTED MUTATIONS:"])
 def test_endpoint_grouping_preserves_indices_documents_and_priorities(execution_views, title):
     candidates = execution_views[1].preview.candidates
     second = replace(
@@ -180,7 +212,7 @@ def test_review_and_preview_use_priority_spans(execution_views):
     console.print = collect
     render_scan(console, safe, verbose=True)
     render_mutations(
-        console, tuple(enumerate(active.preview.candidates, 1)), title="Selected Mutations:"
+        console, tuple(enumerate(active.preview.candidates, 1)), title="SELECTED MUTATIONS:"
     )
     for priority in (InterestPriority.CRITICAL_INTEREST, InterestPriority.HIGH_INTEREST):
         word = priority_label(priority, compact=True).plain
@@ -248,12 +280,12 @@ def test_query_response_console_is_verbose_only_and_mutations_show_actual_respon
     assert "PLAIN_BODY" in verbose and "Binary/unrenderable" in verbose
     assert "No HTTP response was received" in verbose
     assert "truncated" in verbose and "UNSHOWN_TAIL" not in verbose
-    assert verbose.count("\nResponse\n") == 6
+    assert verbose.count("\nRESPONSE\n") == 6
     assert "readAndBurn - " not in verbose
     output = capture(render_active_execution, active)
     assert "2 executed; 1 SUCCESS; 1 GRAPHQL_ERROR." in output
     assert "MUTATION_BODY" in output and "OBSERVED_ERROR" in output
-    assert output.count("\nResponse\n") == 2
+    assert output.count("\nRESPONSE\n") == 2
     assert "deleteUser" not in output
     for repeated in ("identified", "generated", "blocked for safety", "selected", "confirmed"):
         assert repeated not in output
@@ -265,10 +297,11 @@ def test_reports_show_attempted_query_and_mutation_responses_safely(execution_vi
     context = build_report(active, generated_at=STAMP)
     before = render_report(context, ReportFormat.JSON)
     output = render_report(context, format)
-    assert "QUERY_BODY" in output and "MUTATION_BODY" in output
+    assert "QUERY_BODY" not in output and "MUTATION_BODY" not in output
+    assert "Response values omitted from compact preview" in output
     assert "OBSERVED_ERROR" in output and "PLAIN_BODY" in output
     assert "Binary/unrenderable" in output
-    assert "truncated" in output and "UNSHOWN_TAIL" not in output
+    assert "BODY_PREFIX" not in output and "UNSHOWN_TAIL" not in output
     assert "Duration" in output
     assert "No HTTP response was received" in output
     sections = {section.title: section for section in technical_sections(context)}
@@ -282,14 +315,14 @@ def test_reports_show_attempted_query_and_mutation_responses_safely(execution_vi
     )
     assert blocked.response is None and blocked.request_blocks == ()
     if format is ReportFormat.HTML:
-        assert output.count("<details>") == 8
+        assert output.count('<details class="response">') == 6
         assert "<summary>Server response - HTTP 200 - SUCCESS</summary>" in output
         assert "<script>" not in output and "&lt;script&gt;" in output
-        assert '"value": "QUERY_BODY"' in unescape(output)
+        assert '"value": "QUERY_BODY"' not in unescape(output)
     else:
-        assert output.count("#### Response") == 8
+        assert len(re.findall(r"^(?:#{2,6} Response|\*\*Response\*\*)$", output, re.M)) == 6
         assert "````text\n</code><script>" in output
-        assert '"value": "QUERY_BODY"' in output
+        assert '"value": "QUERY_BODY"' not in output
     assert render_report(context, ReportFormat.JSON) == before
     canonical = json.loads(before)
     execution = next(
@@ -316,7 +349,7 @@ def test_unexecuted_batch_has_no_response_and_decline_is_concise(execution_views
         confirmed=False,
     )
     output = capture(render_active_execution, active)
-    assert "0 executed." in output and "Response" not in output
+    assert "0 executed." in output and "RESPONSE" not in output
     assert ("Batch confirmation declined" in output) is selected
     for section in technical_sections(build_report(active)):
         if section.title == "Active Mutation Analysis":
@@ -332,19 +365,23 @@ def ai_view(execution_views):
         "[bold]high-interest[/bold] and highly relevant; critical-interest, medium-interest, "
         "low-interest, informational-interest."
     )
-    interpretation = validate_interpretation(
-        json.dumps(
-            {
-                **security_answer_fields(context),
-                "scan_summary": {"text": execution_summary(context), "operations": []},
-                "operation_review": [{"operation": reference, "explanation": prose}],
-                "limitations": [{"operations": [], "text": "Runtime assessment remains limited."}],
-            }
-        ),
-        context,
-    )
+    payload = security_answer_fields(context)
+    set_operations(payload, [{"operation": reference, "interpretation": prose}])
+    payload["limitations"] = [
+        {"references": reference_items([], []), "text": "Runtime assessment remains limited."}
+    ]
+    interpretation = validate_interpretation(json.dumps(payload), context)
     return AIInterpretationResult(
-        AIAnalysisStatus.SUCCESS, "qwen3:8b", STAMP, 0.1, context.metadata, interpretation
+        AIAnalysisStatus.SUCCESS,
+        "qwen3:8b",
+        STAMP,
+        0.1,
+        context.metadata,
+        interpretation,
+        references=AIReferenceProjection(
+            operations=context.operations, security_facts=context.security_facts
+        ),
+        execution_summary=execution_summary(context),
     )
 
 
@@ -354,24 +391,24 @@ def test_ai_tables_preserve_stored_prose_and_validated_facts(execution_views, ai
     context = build_ai_context(active)
     result = ai_view
     interpretation = result.interpretation
-    prose = interpretation.operation_review[0].explanation
+    prose = interpretation.operation_interpretations[0].interpretation
     report = build_report(active, generated_at=STAMP, ai_interpretation=result)
     before = tuple(render_report(report, format) for format in ReportFormat)
     output = capture(render_ai, result, width=width, verbose=True)
     assert max(map(len, output.splitlines())) <= width
-    assert "AI-Assisted Interpretation" in output
-    assert "Model-generated interpretation" in output
-    assert "Execution Summary" in output and "Review Focus" not in output
-    assert "Operation Review" in output
+    assert "AI-ASSISTED INTERPRETATION" in output
+    assert "AI-generated interpretation" in output
+    assert "EXECUTION SUMMARY" in output and "Review Focus" not in output
+    assert "OPERATION ANALYSIS" in output
     assert "Operation Explanations" not in output and "Manual Review Suggestions" not in output
-    assert "Limitations" in output
+    assert "LIMITATIONS" in output
     assert "HIGH" in output and "CRITICAL" in output
     assert "[bold]" in output
     assert "highly" in output
     normalized = " ".join(output.split())
     assert "6 attempted" in normalized and "1 SUCCESS" in normalized
-    assert interpretation.scan_summary.text == execution_summary(context)
-    assert interpretation.operation_review[0].explanation == prose
+    assert result.execution_summary == execution_summary(context)
+    assert interpretation.operation_interpretations[0].interpretation == prose
     assert tuple(render_report(report, format) for format in ReportFormat) == before
     if width == 100:
         segments = []
@@ -385,7 +422,7 @@ def test_ai_tables_preserve_stored_prose_and_validated_facts(execution_views, ai
         console.print = collect
         render_ai(console, result, verbose=True)
         references = [segment for segment in segments if "endpoint_1" in segment.text]
-        assert len(references) == 1
+        assert len(references) >= len(context.operations)
         assert all(segment.style.color.name == "cyan" for segment in references)
 
 
@@ -422,25 +459,23 @@ def test_rendered_titles_and_tables_use_structural_styles(execution_views, ai_vi
     monkeypatch.setattr(console, "print", collect)
     safe, active = execution_views
     render_scan(console, safe)
-    for title in ("Active Mutation candidates:", "Selected Mutations:"):
+    for title in ("ACTIVE MUTATION CANDIDATES:", "SELECTED MUTATIONS:"):
         render_mutations(console, tuple(enumerate(active.preview.candidates, 1)), title=title)
     render_active_execution(console, active)
     render_ai(console, ai_view, verbose=True)
     assert titles == [
-        "Security Review",
-        "Generated Queries",
-        "Query Execution",
-        "Active Mutation candidates:",
-        "Selected Mutations:",
-        "Mutation Execution",
-        "AI-Assisted Interpretation",
-        "Execution Summary (validated facts)",
-        "Security Summary",
-        "Security Fact Reviews",
-        "Security Controls Observed",
-        "Cross-Capability Analysis",
-        "Operation Review",
-        "Limitations",
+        "OPERATION REVIEW CANDIDATES",
+        "GENERATED QUERIES",
+        "QUERY EXECUTION",
+        "ACTIVE MUTATION CANDIDATES:",
+        "SELECTED MUTATIONS:",
+        "MUTATION EXECUTION",
+        "AI-ASSISTED INTERPRETATION",
+        "EXECUTION SUMMARY (VALIDATED FACTS)",
+        "INTERPRETIVE SUMMARY",
+        "OPERATION ANALYSIS",
+        "LIMITATIONS",
+        "AI GENERATION METADATA",
     ]
     for table in tables:
         stream = StringIO()
@@ -452,7 +487,7 @@ def test_rendered_titles_and_tables_use_structural_styles(execution_views, ai_vi
 def test_structural_console_spacing(execution_views, ai_view, width):
     safe, active = execution_views
     compact = capture(render_scan, safe, width=width)
-    for title in ("Security Review", "Generated Queries", "Query Execution"):
+    for title in ("OPERATION REVIEW CANDIDATES", "GENERATED QUERIES", "QUERY EXECUTION"):
         assert_separated(compact, title)
     assert re.search(r"\n\n +Operation +Outcome", compact)
     assert len(compact.splitlines()) < 65
@@ -460,19 +495,22 @@ def test_structural_console_spacing(execution_views, ai_view, width):
 
     output = capture(render_ai, ai_view, width=width, verbose=True)
     for title in (
-        "Execution Summary",
-        "Operation Review",
-        "Limitations",
+        "EXECUTION SUMMARY",
+        "OPERATION ANALYSIS",
+        "LIMITATIONS",
     ):
         assert_separated(output, title)
-    assert "Model: qwen3:8b\nAI status: SUCCESS\n\nExecution Summary" in output
-    assert "Operation Review\n\n" in output
+    assert "Model: qwen3:8b\nAI status: SUCCESS" in output
+    assert "AI status: SUCCESS\n\nEXECUTION SUMMARY" in output
+    assert "OPERATION ANALYSIS\n" in output
+    assert output.index("LIMITATIONS") < output.index("AI GENERATION METADATA")
+    assert_separated(output, "AI GENERATION METADATA")
     for rendered in (compact, output):
         assert "\n\n\n" not in rendered
         assert max(map(len, rendered.splitlines())) <= width
         assert all(not line or line.strip() for line in rendered.splitlines())
 
-    for title in ("Active Mutation candidates:", "Selected Mutations:"):
+    for title in ("ACTIVE MUTATION CANDIDATES:", "SELECTED MUTATIONS:"):
         candidates = tuple(enumerate(active.preview.candidates, 1))
         preview = capture(render_mutations, candidates, title=title, width=100)
         for index, _candidate in candidates[1:]:

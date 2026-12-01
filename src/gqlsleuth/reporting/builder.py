@@ -17,6 +17,7 @@ from gqlsleuth.domain.analysis import InterestPriority, OperationCategory
 from gqlsleuth.domain.models import ConfidenceLevel, Evidence, EvidenceType
 from gqlsleuth.domain.query_generation import OperationGenerationResult
 from gqlsleuth.presentation.object_lookup import object_lookup_follow_ups
+from gqlsleuth.presentation.recovery import present_recovery
 from gqlsleuth.reporting.models import (
     ActiveReport,
     EndpointReport,
@@ -104,6 +105,15 @@ def build_report(
         )
         schema = next((item for item in schema_scan.schemas if item.endpoint == url), None)
         analyzed = next((item for item in analysis.endpoints if item.endpoint == url), None)
+        retrieval = (
+            (
+                introspected.progressive.last_result
+                if introspected.progressive
+                else introspected.reduced_result or introspected.full_result
+            )
+            if introspected
+            else None
+        )
         endpoints.append(
             EndpointReport(
                 endpoint=url,
@@ -115,6 +125,22 @@ def build_report(
                 else (),
                 introspection_status=introspected.status.value if introspected else None,
                 introspection_reason=introspected.reason if introspected else None,
+                minimal_introspection_status=introspected.minimal_result.status.value
+                if introspected
+                else None,
+                schema_retrieval_status=introspected.schema_retrieval_status.value
+                if introspected
+                else None,
+                schema_retrieval_category=retrieval.status.value if retrieval else None,
+                schema_retrieval_reason=introspected.schema_retrieval_reason
+                if introspected
+                else None,
+                schema_retrieval_summary=introspected.schema_retrieval_summary
+                if introspected
+                else None,
+                recovery=present_recovery(introspected.progressive)
+                if introspected and introspected.progressive
+                else None,
                 schema_summary=schema.summary if schema else None,
                 analyzed_operation_count=len(analyzed.operations)
                 if analyzed and analyzed.success
@@ -128,7 +154,7 @@ def build_report(
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=UTC)
     context = ReportContext(
-        report_schema_version=1,
+        report_schema_version=2,
         gqlsleuth_version=__version__,
         generated_at=timestamp.astimezone(UTC),
         target=discovery.target,
@@ -190,6 +216,16 @@ def build_report(
         if isinstance(result, ActiveExecutionScanResult)
         else None,
         ai_interpretation=ai_interpretation,
+        ai_endpoint_urls=tuple(
+            (f"endpoint_{index}", endpoint)
+            for index, endpoint in enumerate(
+                dict.fromkeys(
+                    [item.endpoint for item in analysis.endpoints]
+                    + [item.endpoint for item in schema_scan.schemas]
+                ),
+                1,
+            )
+        ),
         graphql_security_review=safe.query_generation.security_review,
         sensitive_input_review=safe.query_generation.sensitive_input_review or None,
         sensitive_input_validation=result.sensitive_input_validation
@@ -331,13 +367,19 @@ def _issues(
                 )
             )
     for item in introspection.introspections:
-        if item.status.value != "enabled":
+        if item.schema_retrieval_status.value == "partial":
+            issues.append(ReportIssue("schema", item.endpoint, None, "partial", item.reason))
+        elif (
+            item.schema_retrieval_status.value not in {"retrieved", "partial"}
+            and item.status.value != "enabled"
+        ):
             issues.append(
                 ReportIssue("introspection", item.endpoint, None, item.status.value, item.reason)
             )
         for error_type, message in (
             (item.minimal_error_type, item.minimal_error_message),
             (item.full_error_type, item.full_error_message),
+            (item.reduced_error_type, item.reduced_error_message),
         ):
             if error_type:
                 issues.append(
@@ -465,7 +507,15 @@ def _recommendations(context: ReportContext) -> tuple[str, ...]:
         recommendations.append(
             "Review BLOCKED_SAFETY Mutations manually; do not execute them automatically."
         )
-    if any(item.stage in {"introspection", "schema"} for item in context.errors_and_limitations):
+    if any(item.code == "partial" for item in context.errors_and_limitations):
+        recommendations.append(
+            "Account for incomplete schema and operation coverage "
+            "when reviewing partial schema retrieval."
+        )
+    if any(
+        item.stage in {"introspection", "schema"} and item.code != "partial"
+        for item in context.errors_and_limitations
+    ):
         recommendations.append(
             "Investigate the recorded introspection or schema-parsing failures manually."
         )

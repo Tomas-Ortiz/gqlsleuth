@@ -8,13 +8,13 @@ from io import StringIO
 import pytest
 from rich.console import Console
 
-from fixtures.ai_response import security_answer_fields
+from fixtures.ai_response import reference_items, security_answer_fields
 from fixtures.whole_scan_ai import SDL, SECRET, assemble
 from gqlsleuth.ai.context import build_ai_context, serialize_context
 from gqlsleuth.ai.models import AIAnalysisStatus, AIInterpretation, AIInterpretationResult
-from gqlsleuth.ai.prompt import build_system_prompt, execution_summary
+from gqlsleuth.ai.prompt import build_system_prompt
 from gqlsleuth.domain.authorization_policy import PolicyStatus
-from gqlsleuth.domain.models import ScanMode
+from gqlsleuth.domain.models import ConfidenceLevel, ScanMode, Target
 from gqlsleuth.domain.subscriptions import SubscriptionOutcome
 from gqlsleuth.infrastructure.http import HttpClient
 from gqlsleuth.infrastructure.ollama import OllamaClient
@@ -22,6 +22,8 @@ from gqlsleuth.infrastructure.websocket import WebSocketClient
 from gqlsleuth.presentation.assessment import CAPABILITY_ORDER, build_assessment
 from gqlsleuth.presentation.completed import render_completed_assessment
 from gqlsleuth.presentation.console import CONSOLE_THEME, render_ai
+from gqlsleuth.presentation.multiplicity import render_multiplicity
+from gqlsleuth.presentation.query_depth import render_query_depth
 from gqlsleuth.reporting.builder import build_report
 from gqlsleuth.reporting.models import ReportFormat, ReportIssue
 from gqlsleuth.reporting.presentation import human_sections, technical_sections
@@ -60,12 +62,51 @@ def test_summary_counts_only_existing_facts_in_explicit_order(whole):
     assert summary.unresolved_checks == 0
     assert [item.state for item in summary.manual_review[:3]] == ["VIOLATION"] * 3
     assert all(item.state == "REVIEW" for item in summary.manual_review[3:])
+    assert summary.review_candidate_count == len(summary.manual_review) - 3
     caps = [name for name, _ in summary.capabilities]
     assert caps == [name for name in CAPABILITY_ORDER if name in caps]
     assert ("Query Multiplicity", "OBSERVED") in summary.capabilities
     assert ("Query Depth", "CONTROL") in summary.capabilities
     assert dict(summary.overview)["Upload surface"] == "Detected"
     assert summary.mutations == ()  # Separate capability Mutations are not ordinary executions.
+
+
+def test_compact_capability_and_manual_review_status_colors(whole):
+    console = Console(file=StringIO(), theme=CONSOLE_THEME, force_terminal=True, width=160)
+    segments = []
+
+    def collect(*objects, **kwargs):
+        for value in objects:
+            if not isinstance(value, str):
+                segments.extend(console.render(value))
+
+    console.print = collect
+    render_completed_assessment(console, whole)
+    for word, color in (("OBSERVED", "green"), ("CONTROL", "green"), ("REVIEW", "yellow")):
+        matches = [segment for segment in segments if segment.text.strip() == word]
+        assert matches and all(segment.style.color.name == color for segment in matches)
+
+
+@pytest.mark.parametrize(
+    "renderer,attribute,word,color",
+    [
+        (render_multiplicity, "multiplicity", "ACCEPTED", "green"),
+        (render_query_depth, "query_depth", "REJECTED", "yellow"),
+    ],
+)
+def test_compact_active_runtime_observation_colors(whole, renderer, attribute, word, color):
+    console = Console(file=StringIO(), theme=CONSOLE_THEME, force_terminal=True, width=160)
+    segments = []
+
+    def collect(*objects, **kwargs):
+        for value in objects:
+            if not isinstance(value, str):
+                segments.extend(console.render(value))
+
+    console.print = collect
+    renderer(console, getattr(whole, attribute))
+    matches = [segment for segment in segments if segment.text.strip() == word]
+    assert matches and all(segment.style.color.name == color for segment in matches)
 
 
 @pytest.mark.parametrize(
@@ -124,6 +165,103 @@ def test_distinct_endpoint_overview_and_findings_remain_visible(whole):
     assert len(summary.findings) == 6
 
 
+@pytest.mark.parametrize(
+    "coverage", ["full", "partial", "missing", "parse_failure", "mixed", "none"]
+)
+def test_human_operation_counts_distinguish_unknown_partial_and_zero(phase_ten_scan, coverage):
+    report = build_report(phase_ten_scan("type Query { ping: String }")[0])
+    endpoint = report.endpoints[0]
+    if coverage == "partial":
+        endpoints = (replace(endpoint, schema_retrieval_status="partial"),)
+    elif coverage in {"missing", "parse_failure"}:
+        endpoints = (
+            replace(
+                endpoint,
+                schema_summary=None,
+                schema_retrieval_status=("blocked" if coverage == "missing" else "retrieved"),
+            ),
+        )
+    elif coverage == "mixed":
+        endpoints = (
+            endpoint,
+            replace(
+                endpoint,
+                endpoint="https://other.example/graphql",
+                schema_summary=None,
+                schema_retrieval_status="blocked",
+            ),
+        )
+    elif coverage == "none":
+        endpoints = ()
+    else:
+        endpoints = (endpoint,)
+    report = replace(report, endpoints=endpoints)
+    canonical_before = render_report(report, ReportFormat.JSON)
+    overview = dict(build_assessment(report).overview)
+    expected_queries = "1"
+    expected_absent_roots = "0"
+    if coverage in {"missing", "parse_failure", "none"}:
+        expected_queries = expected_absent_roots = "Not assessed"
+    elif coverage in {"partial", "mixed"}:
+        expected_queries = "1 (partial coverage)"
+        expected_absent_roots = "0 (partial coverage)"
+    assert overview["Queries"] == expected_queries
+    assert overview["Mutations"] == overview["Subscriptions"] == expected_absent_roots
+    assert all(s.title != "Executive Scan Summary" for s in technical_sections(report))
+    for format in (ReportFormat.MARKDOWN, ReportFormat.HTML):
+        rendered = render_report(report, format)
+        assert expected_queries in rendered.replace("\\", "")
+        assert rendered.count("Safety Notice") == 1
+    assert render_report(report, ReportFormat.JSON) == canonical_before
+    assert isinstance(report.summary["query_count"], int)
+
+
+@pytest.mark.parametrize("mode", [ScanMode.SAFE, ScanMode.ACTIVE])
+@pytest.mark.parametrize("width", [40, 100])
+@pytest.mark.parametrize("endpoint_count", [0, 1, 2])
+def test_compact_target_and_discovered_endpoints(
+    phase_ten_scan, monkeypatch, mode, width, endpoint_count
+):
+    import gqlsleuth.presentation.completed as completed
+
+    safe, _ = phase_ten_scan(mode=mode)
+    report = build_report(safe)
+    target = "https://Example.test:5013/"
+    urls = ("https://example.test:5013/graphql", "https://example.test:5013/api/graphql")
+    confidences = (ConfidenceLevel.CONFIRMED, ConfidenceLevel.PROBABLE)
+    report = replace(
+        report,
+        target=Target.parse(target),
+        endpoints=tuple(
+            replace(report.endpoints[0], endpoint=url, confidence=confidence)
+            for url, confidence in zip(urls[:endpoint_count], confidences, strict=False)
+        )
+        + tuple(
+            replace(
+                report.endpoints[0],
+                endpoint=f"https://example.test/{confidence.value}",
+                confidence=confidence,
+            )
+            for confidence in (ConfidenceLevel.POSSIBLE, ConfidenceLevel.NOT_DETECTED)
+        ),
+    )
+    monkeypatch.setattr(completed, "build_report", lambda *args, **kwargs: report)
+    text = capture(safe, width=width)
+    header = text.split("GraphQL Overview", 1)[0]
+    # Rich may fold long URLs on narrow terminals, but must preserve every character.
+    compact_header = "".join(header.split())
+    assert "Target:" + target in compact_header
+    assert "Mode:" + mode.value.upper() in compact_header
+    assert header.count("GraphQL endpoint:") == endpoint_count
+    for url in urls[:endpoint_count]:
+        assert "GraphQLendpoint:" + url in compact_header
+    assert "possible" not in header and "not_detected" not in header
+    if endpoint_count == 2:
+        assert compact_header.index(urls[0]) < compact_header.index(urls[1])
+    assert f"{endpoint_count} confirmed / probable" in " ".join(text.split())
+    assert max(map(len, text.splitlines())) <= width
+
+
 @pytest.mark.parametrize("width", [45, 80, 120])
 @pytest.mark.parametrize("verbose", [False, True])
 def test_rendering_is_local_and_preserves_result_json_and_ai(whole, monkeypatch, width, verbose):
@@ -142,15 +280,15 @@ def test_rendering_is_local_and_preserves_result_json_and_ai(whole, monkeypatch,
     monkeypatch.setattr(WebSocketClient, "__enter__", forbidden)
     text = capture(whole, width=width, verbose=verbose)
     assert max(map(len, text.splitlines())) <= width
-    assert "GQLSleuth Assessment" in text and "Security Validation" in text
+    assert "GQLSLEUTH ASSESSMENT" in text and "SECURITY VALIDATION" in text
     assert SECRET not in text
     if not verbose:
-        assert "Variables:" not in text and "Response" not in text
+        assert "Variables:" not in text and "\nRESPONSE\n" not in text
         assert "Evidence Summary" not in text
         assert "Use --verbose" in text
     else:
         for title in ("Discovery & Schema", "Operations & Execution", "Specialized Surfaces"):
-            assert title in text
+            assert title.upper() in text
     for format in (ReportFormat.MARKDOWN, ReportFormat.HTML):
         render_report(report, format)
     assert whole == before
@@ -159,14 +297,14 @@ def test_rendering_is_local_and_preserves_result_json_and_ai(whole, monkeypatch,
     assert serialize_context(after) == serialized and build_system_prompt(after) == prompt
 
 
-def test_caps_report_exact_omissions_and_verbose_keeps_every_item(whole):
+def test_caps_report_exact_omissions_and_verbose_is_bounded(whole):
     auth = whole.authentication_token_security
     expanded = replace(
         whole, authentication_token_security=replace(auth, findings=auth.findings * 12)
     )
     compact = capture(expanded)
-    assert "7 additional findings" in compact
-    assert "additional findings" not in capture(expanded, verbose=True)
+    assert "Showing 10 of 17 findings" in compact
+    assert "Showing 10 of 17 findings" not in capture(expanded, verbose=True)
     review = expanded.safe_execution.query_generation.security_review
     generation = replace(
         expanded.safe_execution.query_generation,
@@ -180,7 +318,7 @@ def test_caps_report_exact_omissions_and_verbose_keeps_every_item(whole):
         ),
     )
     view = build_assessment(build_report(expanded))
-    assert f"{len(view.manual_review) - 8} additional manual review items" in capture(expanded)
+    assert f"Showing 8 of {len(view.manual_review)} prioritized review items" in capture(expanded)
 
 
 @pytest.mark.parametrize("format", [ReportFormat.MARKDOWN, ReportFormat.HTML])
@@ -209,34 +347,27 @@ def test_human_hierarchy_retains_every_technical_section_and_safety_last(whole, 
 def test_ai_compact_caps_insights_and_verbose_retains_complete_answer(whole):
     context = build_ai_context(whole)
     fields = security_answer_fields(context)
-    fields["cross_capability_insights"] = [
-        {"security_facts": ["SF1", "SF2"], "text": f"Scoped manual correlation {index}."}
-        for index in range(4)
-    ]
-    interpretation = AIInterpretation.model_validate(
+    fields["review_insights"] = [
         {
-            **fields,
-            "scan_summary": {
-                "text": execution_summary(context),
-                "operations": [],
-                "security_facts": [],
-            },
-            "operation_review": [],
-            "limitations": [],
+            "references": reference_items([], ["SF1", "SF2"]),
+            "interpretation": f"Scoped manual correlation {index}.",
+            "manual_follow_up": "Manually compare the intended policy.",
         }
-    )
+        for index in range(3)
+    ]
+    interpretation = AIInterpretation.model_validate(fields)
     result = AIInterpretationResult(
         AIAnalysisStatus.SUCCESS, "qwen3:8b", STAMP, 1.0, context.metadata, interpretation
     )
     output = StringIO()
     render_ai(Console(file=output, width=120, theme=CONSOLE_THEME), result)
     text = output.getvalue()
-    assert "Security Summary" in text and "Model-generated interpretation" in text
-    assert "Execution Summary" not in text and "Security Fact Reviews" not in text
-    assert "1 additional AI entries" in text
+    assert "INTERPRETIVE SUMMARY" in text and "AI-generated interpretation" in text
+    assert "EXECUTION SUMMARY" not in text and "SECURITY FACT REVIEWS" not in text
+    assert f"{len(context.operations)} additional AI entries" in text
     output = StringIO()
     render_ai(Console(file=output, width=120, theme=CONSOLE_THEME), result, verbose=True)
-    assert "Execution Summary (validated facts)" in output.getvalue()
+    assert "EXECUTION SUMMARY (VALIDATED FACTS)" in output.getvalue()
     report = build_report(whole, ai_interpretation=result)
     for format in (ReportFormat.MARKDOWN, ReportFormat.HTML):
         text = render_report(report, format)
@@ -277,8 +408,9 @@ def test_limitations_cap_and_query_classifications_are_not_successes(whole, monk
     assert view.query_outcomes == (("SUCCESS", 1), ("GRAPHQL_ERROR", 1), ("SKIPPED_SAFETY", 1))
     monkeypatch.setattr(completed, "build_report", lambda *args, **kwargs: report)
     text = capture(whole)
-    assert "3 additional limitations; use --verbose." in text
-    assert "FAILURE 4" in text and "FAILURE 5" not in text
+    assert "Showing 5 of 9 limitations" in text
+    assert "classified SUCCESS contained top-level GraphQL data: null" in " ".join(text.split())
+    assert "FAILURE 3" in text and "FAILURE 4" not in text
     assert "FAILURE 7" in capture(whole, verbose=True)
 
 

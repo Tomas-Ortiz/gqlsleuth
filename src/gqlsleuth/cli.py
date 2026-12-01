@@ -1,11 +1,13 @@
 """CLI options, workflow orchestration, and explicit ACTIVE user interaction."""
 
+import math
 import re
 import sys
+from contextlib import nullcontext
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, NoReturn
 
 import typer
 from pydantic import JsonValue
@@ -15,7 +17,12 @@ from typer._click import Context, HelpFormatter
 from typer.core import TyperGroup
 
 from gqlsleuth import __version__
-from gqlsleuth.ai.models import AIInterpretationResult
+from gqlsleuth.ai.models import (
+    DEFAULT_AI_TIMEOUT_SECONDS,
+    MAX_AI_ATTEMPTS,
+    AIInterpretationResult,
+    AIProgress,
+)
 from gqlsleuth.application.abuse_controls import AbuseControlSession, prepare_abuse_controls
 from gqlsleuth.application.active_execution import (
     ActiveExecutionScanResult,
@@ -40,7 +47,11 @@ from gqlsleuth.application.object_authorization import run_object_authorization_
 from gqlsleuth.application.query_depth import execute_query_depth, prepare_query_depth
 from gqlsleuth.application.reporting import generate_reports
 from gqlsleuth.application.safe_execution import SafeExecutionScanResult, run_safe_execution_scan
-from gqlsleuth.application.scan_configuration import map_auth_context_inputs, map_target_http_inputs
+from gqlsleuth.application.scan_configuration import (
+    map_auth_context_inputs,
+    map_scan_inputs,
+    map_target_http_inputs,
+)
 from gqlsleuth.application.sensitive_input import SensitiveInputSession
 from gqlsleuth.application.sequential_discovery import (
     execute_sequential_discovery,
@@ -82,6 +93,7 @@ from gqlsleuth.domain.sequential_discovery import (
 from gqlsleuth.domain.subscriptions import SubscriptionSecurityResult
 from gqlsleuth.graphql.subscriptions import parse_subscription_object
 from gqlsleuth.infrastructure.http import HttpClientSettings
+from gqlsleuth.infrastructure.redirect_consent import RedirectConsent, RedirectNotice
 from gqlsleuth.infrastructure.upload_file import read_upload_file
 from gqlsleuth.presentation.abuse_controls import render_abuse_controls
 from gqlsleuth.presentation.authentication import PROBE_LABELS, render_authentication
@@ -89,13 +101,18 @@ from gqlsleuth.presentation.authorization_policy import render_authorization_pol
 from gqlsleuth.presentation.completed import render_completed_assessment
 from gqlsleuth.presentation.console import (
     CONSOLE_THEME,
+    ScanActivity,
+    activity_status,
     render_active_gate,
     render_ai,
     render_differential,
     render_error,
     render_mutations,
+    render_pre_active_context,
+    render_redirect_notice,
     render_reports,
     render_root_help,
+    render_scan_header,
     render_state_warning,
 )
 from gqlsleuth.presentation.federation import render_federation
@@ -111,7 +128,19 @@ from gqlsleuth.reporting.models import ReportFormat
 
 
 class RootHelpGroup(TyperGroup):
-    """Keep Typer's header/options and group scan guidance in root command help."""
+    """Share product identity across invocations and retain custom root help guidance."""
+
+    def parse_args(self, ctx: Context, args: list[str]) -> list[str]:
+        # Eager --help and bare-command help exit before command callbacks run.
+        # Context metadata is per invocation; nested groups share the marker.
+        if (
+            ctx.parent is None
+            and not ctx.resilient_parsing
+            and not ctx.meta.get("gqlsleuth_header_rendered")
+        ):
+            render_scan_header(console, __version__)
+            ctx.meta["gqlsleuth_header_rendered"] = True
+        return super().parse_args(ctx, args)
 
     def format_help(self, ctx: Context, formatter: HelpFormatter) -> None:
         commands = []
@@ -173,6 +202,12 @@ def _parse_formats(values: list[str] | None) -> tuple[ReportFormat, ...]:
     return tuple(formats)
 
 
+def _validate_ai_timeout(value: float | None) -> float | None:
+    if value is not None and (not math.isfinite(value) or value <= 0):
+        raise typer.BadParameter("AI timeout must be a finite positive number of seconds.")
+    return value
+
+
 @app.command()
 def scan(
     target: Annotated[
@@ -224,6 +259,19 @@ def scan(
             help=("Optional local Ollama/qwen3:8b interpretation. Default: disabled."),
         ),
     ] = False,
+    ai_timeout: Annotated[
+        float | None,
+        typer.Option(
+            "--ai-timeout",
+            metavar="SECONDS",
+            callback=_validate_ai_timeout,
+            show_default=False,
+            help=(
+                "Finite positive local AI inference timeout; used only with --ai. "
+                f"Default: {DEFAULT_AI_TIMEOUT_SECONDS:g}s. Does not affect target requests."
+            ),
+        ),
+    ] = None,
     verbose: Annotated[
         bool,
         typer.Option(
@@ -605,6 +653,7 @@ def scan(
         render_error(error_console, "--output / -o requires at least one --format / -f.")
         raise typer.Exit(code=2)
     try:
+        map_scan_inputs(target, mode=mode)
         selected_upload_case = None
         if (
             subscription_expect_deny
@@ -730,10 +779,25 @@ def scan(
         raise typer.Exit(code=2) from None
     if mode is ScanMode.ACTIVE:
         render_active_gate(console)
+    activity: ScanActivity | None = None
+
+    def confirm_redirect(notice: RedirectNotice) -> bool:
+        with activity.paused() if activity is not None else nullcontext():
+            render_redirect_notice(console, notice)
+            try:
+                return typer.confirm(
+                    "Allow redirect and credential forwarding to this origin?", default=False
+                )
+            except (typer.Abort, EOFError, KeyboardInterrupt):
+                redirect_consent.cancel()
+                _cancel_scan()
+
+    redirect_consent = RedirectConsent(confirm_redirect if _interactive_stdin() else None)
     try:
         http_settings = map_target_http_inputs(
             headers=headers, timeout=timeout, verify_tls=verify_tls, proxy=proxy
         )
+        http_settings = http_settings.model_copy(update={"redirect_consent": redirect_consent})
         if auth_security_review:
             bearer_token(http_settings)
         idor_context_label = None
@@ -746,43 +810,47 @@ def scan(
                 style="gql.warning",
             )
         result: DifferentialScanResult | SafeExecutionScanResult
-        if object_auth_review:
-            result = run_object_authorization_scan(
-                target,
-                cases=object_cases,
-                contexts=contexts or (),
-                mode=mode,
-                http_settings=http_settings,
-                nested_auth_review=nested_auth_review,
-            )
-        elif contexts is not None and not idor_review:
-            if nested_auth_review:
-                result = run_differential_scan(
+        with activity_status(console, "Scanning target, please wait...") as activity:
+            if object_auth_review:
+                result = run_object_authorization_scan(
                     target,
-                    contexts=contexts,
-                    http_settings=http_settings,
-                    mode=mode,
-                    nested_auth_review=True,
-                )
-            else:
-                result = run_differential_scan(
-                    target, contexts=contexts, http_settings=http_settings, mode=mode
-                )
-        else:
-            result = run_safe_execution_scan(target, mode=mode, http_settings=http_settings)
-        if auth_policy_review:
-            result = replace(
-                result,
-                authorization_policy_validation=evaluate_authorization_policy(
-                    result.object_authorization_review,
-                    assertions=policy_assertions,
                     cases=object_cases,
-                    context_names=tuple(item.name for item in contexts or ()),
-                    enabled=True,
-                    object_review_enabled=object_auth_review,
+                    contexts=contexts or (),
                     mode=mode,
-                ),
-            )
+                    http_settings=http_settings,
+                    nested_auth_review=nested_auth_review,
+                )
+            elif contexts is not None and not idor_review:
+                if nested_auth_review:
+                    result = run_differential_scan(
+                        target,
+                        contexts=contexts,
+                        http_settings=http_settings,
+                        mode=mode,
+                        nested_auth_review=True,
+                    )
+                else:
+                    result = run_differential_scan(
+                        target, contexts=contexts, http_settings=http_settings, mode=mode
+                    )
+            else:
+                result = run_safe_execution_scan(target, mode=mode, http_settings=http_settings)
+            if auth_policy_review:
+                result = replace(
+                    result,
+                    authorization_policy_validation=evaluate_authorization_policy(
+                        result.object_authorization_review,
+                        assertions=policy_assertions,
+                        cases=object_cases,
+                        context_names=tuple(item.name for item in contexts or ()),
+                        enabled=True,
+                        object_review_enabled=object_auth_review,
+                        mode=mode,
+                    ),
+                )
+    except KeyboardInterrupt:
+        redirect_consent.cancel()
+        _cancel_scan()
     except GQLSleuthError as error:
         render_error(error_console, str(error))
         raise typer.Exit(code=2) from None
@@ -810,6 +878,27 @@ def scan(
     schema_scan = result.query_generation.operation_analysis.schema_scan
     mode = schema_scan.introspection.detection.discovery.mode
     report_result: SafeExecutionScanResult | ActiveExecutionScanResult = result
+    if mode is ScanMode.ACTIVE:
+        render_pre_active_context(
+            console,
+            result,
+            include_standard_stages=idor_context_label is None,
+            requested_groups=tuple(
+                label
+                for label, enabled in (
+                    ("Authentication & Tokens", auth_security_review),
+                    ("Sequential Object Discovery", idor_discovery),
+                    ("IDOR / BOLA", idor_review),
+                    ("Mutation Authorization", mutation_auth_review),
+                    ("Sensitive Inputs", sensitive_case is not None),
+                    ("File Upload", selected_upload_case is not None),
+                    ("Rate Limiting & Abuse Controls", rate_limit_review),
+                    ("Federation", federation_review),
+                    ("Subscriptions & WebSocket", subscription_review),
+                )
+                if enabled
+            ),
+        )
     if idor_context_label is not None:
         # This exception enters only the IDOR capability, never other named-context ACTIVE stages.
         detection = _run_idor_stage(
@@ -831,13 +920,14 @@ def scan(
         _finish_reports(report_result, report_formats, output)
         return
     if mode is ScanMode.ACTIVE:
+        report_result = _run_active_stage(result, http_settings=http_settings)
+        multiplicity = _run_multiplicity_stage(result, http_settings=http_settings, verbose=verbose)
+        query_depth = _run_depth_stage(result, http_settings=http_settings, verbose=verbose)
         authentication = (
             _run_authentication_stage(result, http_settings=http_settings, verbose=verbose)
             if auth_security_review
             else None
         )
-        multiplicity = _run_multiplicity_stage(result, http_settings=http_settings, verbose=verbose)
-        query_depth = _run_depth_stage(result, http_settings=http_settings, verbose=verbose)
         sequential = (
             _run_sequential_stage(
                 result, seeds=discovery_seeds, http_settings=http_settings, verbose=verbose
@@ -865,7 +955,7 @@ def scan(
             else None
         )
         report_result = replace(
-            _run_active_stage(result, http_settings=http_settings),
+            report_result,
             multiplicity=multiplicity,
             query_depth=query_depth,
             sequential_object_discovery=sequential,
@@ -916,11 +1006,34 @@ def scan(
             )
     ai_result = None
     if ai:
-        console.print("AI assistance: interpreting the completed scan with local qwen3:8b...")
-        ai_result = interpret_completed_scan(report_result)
+        try:
+            with activity_status(console, "Generating AI-assisted interpretation...") as update:
+
+                def ai_progress(event: AIProgress) -> None:
+                    if event.state == "started" and event.attempt > 1:
+                        update(
+                            "AI response did not pass validation. "
+                            f"Regenerating ({event.attempt}/{MAX_AI_ATTEMPTS})..."
+                        )
+                    elif verbose and event.state in {"rejected", "accepted"}:
+                        detail = f": {event.validation_code}" if event.validation_code else ""
+                        console.print(
+                            f"AI attempt {event.attempt}/{MAX_AI_ATTEMPTS} {event.state}{detail}",
+                            markup=False,
+                        )
+
+                ai_result = interpret_completed_scan(
+                    report_result,
+                    timeout_seconds=(
+                        DEFAULT_AI_TIMEOUT_SECONDS if ai_timeout is None else ai_timeout
+                    ),
+                    on_progress=ai_progress,
+                )
+        except (typer.Abort, KeyboardInterrupt):
+            _cancel_scan()
     render_completed_assessment(console, report_result, verbose=verbose, ai_result=ai_result)
     if ai_result is not None:
-        render_ai(console, ai_result, verbose=verbose)
+        render_ai(console, ai_result, verbose=verbose, include_operations=False)
     _finish_reports(report_result, report_formats, output, ai_result)
 
 
@@ -946,6 +1059,12 @@ def _finish_reports(
 
 def _interactive_stdin() -> bool:
     return sys.stdin is not None and sys.stdin.isatty()
+
+
+def _cancel_scan() -> NoReturn:
+    """End the entire interaction, rather than treating a terminal abort as a skip."""
+    console.print("Scan cancelled by user.")
+    raise typer.Exit(code=130) from None
 
 
 def _run_multiplicity_stage(
@@ -1001,8 +1120,7 @@ def _run_multiplicity_stage(
                 )
                 break
         except (typer.Abort, EOFError, KeyboardInterrupt):
-            selected, confirmed = (), False
-            console.print("Query-Shape selection/confirmation cancelled.")
+            _cancel_scan()
     result = execute_multiplicity(
         preview, selected_indices=selected, confirmed=confirmed, http_settings=http_settings
     )
@@ -1065,8 +1183,7 @@ def _run_subscription_stage(
             "Execute subscription / WebSocket security validation?", default=False
         )
     except (typer.Abort, EOFError, KeyboardInterrupt):
-        console.print("Subscription confirmation cancelled; zero WebSocket connections.")
-        return preview
+        _cancel_scan()
     result = session.execute(preview=preview, confirmed=confirmed)
     return result
 
@@ -1134,8 +1251,7 @@ def _run_federation_stage(
         render_federation(console, preview, preview=True)
         confirmed = typer.confirm("Execute federation security validation?", default=False)
     except (typer.Abort, EOFError, KeyboardInterrupt):
-        console.print("Federation confirmation cancelled; zero federation requests.")
-        return preview
+        _cancel_scan()
     result = session.execute(preview=preview, confirmed=confirmed)
     return result
 
@@ -1200,8 +1316,7 @@ def _run_file_upload_stage(
         render_file_upload(console, preview, preview=True)
         confirmed = typer.confirm("Execute file upload security validation?", default=False)
     except (typer.Abort, EOFError, KeyboardInterrupt):
-        console.print("Upload confirmation cancelled; zero uploads sent.")
-        return preview
+        _cancel_scan()
     result = session.execute(preview=preview, confirmed=confirmed)
     return result
 
@@ -1244,8 +1359,7 @@ def _run_abuse_control_stage(
             "Execute rate limiting / abuse-control validation?", default=False
         )
     except (typer.Abort, EOFError, KeyboardInterrupt):
-        console.print("Abuse-control selection/confirmation cancelled; zero repeats execute.")
-        return preview
+        _cancel_scan()
     result = session.execute(preview=preview, confirmed=confirmed)
     return result
 
@@ -1320,10 +1434,7 @@ def _run_authentication_stage(
             "Execute authentication and token security probes?", default=False
         )
     except (typer.Abort, EOFError, KeyboardInterrupt):
-        console.print(
-            "Authentication security selection/confirmation cancelled; zero probes execute."
-        )
-        return preview
+        _cancel_scan()
     result = session.execute(preview=preview, confirmed=confirmed)
     return result
 
@@ -1354,7 +1465,7 @@ def _run_idor_stage(
         try:
             confirmed = typer.confirm("Execute IDOR / BOLA detection?", default=False)
         except (typer.Abort, EOFError, KeyboardInterrupt):
-            console.print("IDOR/BOLA confirmation cancelled.")
+            _cancel_scan()
     result = session.execute(preview=preview, confirmed=confirmed)
     return result
 
@@ -1381,7 +1492,7 @@ def _run_sequential_stage(
         try:
             confirmed = typer.confirm("Execute bounded sequential object discovery?", default=False)
         except (typer.Abort, EOFError, KeyboardInterrupt):
-            console.print("Sequential-discovery confirmation cancelled.")
+            _cancel_scan()
     result = execute_sequential_discovery(
         safe,
         seeds=seeds,
@@ -1413,7 +1524,7 @@ def _run_sensitive_stage(
         try:
             confirmed = typer.confirm("Execute sensitive input validation?", default=False)
         except (typer.Abort, EOFError, KeyboardInterrupt):
-            console.print("Sensitive input confirmation cancelled.")
+            _cancel_scan()
     result = session.execute(preview=preview, confirmed=confirmed)
     return result
 
@@ -1440,7 +1551,7 @@ def _run_mutation_authorization_stage(
         try:
             confirmed = typer.confirm("Execute mutation authorization validation?", default=False)
         except (typer.Abort, EOFError, KeyboardInterrupt):
-            console.print("Mutation authorization confirmation cancelled.")
+            _cancel_scan()
     result = session.execute(preview=preview, confirmed=confirmed)
     return result
 
@@ -1476,7 +1587,7 @@ def _run_active_stage(
                     f"Execute these {len(selected)} selected Mutations?", default=False
                 )
         except (typer.Abort, EOFError, KeyboardInterrupt):
-            console.print("Mutation selection/confirmation cancelled; zero Mutations will execute.")
+            _cancel_scan()
     result = execute_selected_mutations(
         preview, selected_indices=selected, confirmed=confirmed, http_settings=http_settings
     )
@@ -1533,8 +1644,7 @@ def _run_depth_stage(
                 )
                 break
         except (typer.Abort, EOFError, KeyboardInterrupt):
-            selected, confirmed = (), False
-            console.print("Query-Depth selection/confirmation cancelled.")
+            _cancel_scan()
     result = execute_query_depth(
         preview, selected_indices=selected, confirmed=confirmed, http_settings=http_settings
     )

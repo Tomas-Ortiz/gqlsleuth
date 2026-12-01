@@ -82,7 +82,7 @@ def test_context_and_all_report_formats_need_no_http_and_do_not_modify_results(
     context = build_report(result, generated_at=STAMP)
     paths = write_reports(context, tuple(ReportFormat), tmp_path)
     assert len(paths) == 3
-    assert context.report_schema_version == 1
+    assert context.report_schema_version == 2
     assert context.evidence == before == result.evidence
     assert context.mode is (ScanMode.SAFE if index == 0 else ScanMode.ACTIVE)
 
@@ -93,7 +93,7 @@ def test_canonical_json_preserves_complete_report_facts(report_results):
     text = render_report(context, ReportFormat.JSON)
     assert text == render_report(context, ReportFormat.JSON)
     report = json.loads(text)
-    assert report["report_schema_version"] == 1
+    assert report["report_schema_version"] == 2
     assert report["target"]["original_url"] == "https://example.com/graphql"
     assert report["mode"] == "safe"
     assert report["endpoints"][0]["schema_summary"]["query_field_count"] == 5
@@ -200,11 +200,10 @@ def test_json_preserves_arbitrary_response_bytes_and_existing_headers_without_re
 
 MAJOR_SECTIONS = [
     "Scan Overview",
-    "Executive Scan Summary",
     "GraphQL Discovery and Confirmation",
     "Introspection",
     "Schema Summary",
-    "Security Review Candidates",
+    "Operation Review",
     "Generated Queries",
     "Safe Query Execution",
     "Evidence Summary",
@@ -232,8 +231,8 @@ def test_human_reports_share_sections_interest_labels_and_omit_raw_bodies(report
     assert "is vulnerable" not in rendered
     assert "Invalid placeholder" in rendered
     assert "query ($id: ID!)" in rendered
-    assert "GraphQL endpoint count" in rendered
-    assert "Query GraphQL error count" in rendered
+    assert "GraphQL endpoints" in rendered
+    assert "GRAPHQL_ERROR" in rendered.replace("\\", "")
     assert "Graphql endpoint count" not in rendered
     assert "Query graphql error count" not in rendered
     if format is ReportFormat.MARKDOWN:
@@ -261,14 +260,17 @@ def test_active_human_reports_show_executed_mutation_documents(report_results, f
 def test_human_sections_do_not_repeat_rule_or_mutation_reasons(report_results):
     active = build_report(report_results[1])
     sections = {section.title: section for section in technical_sections(active)}
-    review_entry = sections["Security Review Candidates"].entries[0]
+    review_entry = sections["Operation Review"].entries[0]
     review_candidate = active.review_candidates[0]
     assert len(review_entry.paragraphs) == len(review_candidate.matched_rules)
     assert all(reason not in review_entry.paragraphs for reason in review_candidate.reasons)
-    assert all(
-        all(label in paragraph for label in ("Keywords:", "Locations:", "Contribution:"))
-        for paragraph in review_entry.paragraphs
-    )
+    for paragraph, match in zip(
+        review_entry.paragraphs, review_candidate.matched_rules, strict=True
+    ):
+        assert "Matched terms:" in paragraph and match.reason in paragraph
+        assert f"(+{match.weight})" not in paragraph
+        assert all(keyword in paragraph for keyword in match.matched_keywords)
+        assert match.locations  # Retained in canonical analysis, omitted from the short reason.
 
     blocked = next(
         entry

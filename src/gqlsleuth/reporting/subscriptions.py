@@ -3,6 +3,7 @@
 import json
 
 from gqlsleuth.domain.subscriptions import SUBSCRIPTION_NOTICE, SubscriptionSecurityResult
+from gqlsleuth.presentation.limits import JSON_DETAIL_NOTICE
 from gqlsleuth.reporting.presentation import ReportEntry, ReportSection
 
 
@@ -17,6 +18,7 @@ def subscription_sections(result: SubscriptionSecurityResult) -> tuple[ReportSec
             ),
         )
         for c in result.candidates
+        if c.failure
     ]
     if result.plan:
         plan = result.plan
@@ -24,6 +26,7 @@ def subscription_sections(result: SubscriptionSecurityResult) -> tuple[ReportSec
             ReportEntry(
                 "Selected Subscription: " + plan.candidate.field.name,
                 details=(
+                    ("Endpoint", plan.candidate.endpoint),
                     ("WebSocket endpoint", plan.ws_url),
                     ("Policy", plan.policy.value.upper()),
                     ("Offered protocols", ", ".join(plan.offered_protocols)),
@@ -41,7 +44,8 @@ def subscription_sections(result: SubscriptionSecurityResult) -> tuple[ReportSec
         entries.append(
             ReportEntry(
                 "WebSocket observation",
-                details=(
+                details=((("Endpoint", result.plan.candidate.endpoint),) if result.plan else ())
+                + (
                     ("Protocol", str(attempt.negotiated_protocol)),
                     ("Connected", str(attempt.connected)),
                     ("ACK", str(attempt.acknowledged)),
@@ -65,11 +69,22 @@ def subscription_sections(result: SubscriptionSecurityResult) -> tuple[ReportSec
     sections = [
         ReportSection(
             "Subscriptions & GraphQL over WebSocket",
-            paragraphs=(SUBSCRIPTION_NOTICE, *result.limitations),
+            paragraphs=(SUBSCRIPTION_NOTICE, *result.limitations, JSON_DETAIL_NOTICE),
             rows=(
                 ("Candidate count", str(len(result.candidates))),
                 ("Confirmed", str(result.confirmed)),
                 ("Connection attempts", str(len(result.attempts))),
+            ),
+            table_headers=("Subscription", "Root", "Return", "Generation", "Endpoint"),
+            table_rows=tuple(
+                (
+                    c.field.name,
+                    c.root,
+                    c.field.type.render(),
+                    "FAILED" if c.failure else "AVAILABLE",
+                    c.endpoint,
+                )
+                for c in result.candidates
             ),
             entries=tuple(entries),
         )

@@ -10,6 +10,7 @@ import pytest
 from rich.console import Console
 from typer.testing import CliRunner
 
+from fixtures.consent_preview import assert_request_preview
 from fixtures.phase22_target import SDL, response_for
 from gqlsleuth import cli
 from gqlsleuth.ai.context import build_ai_context
@@ -58,6 +59,39 @@ def controlled(monkeypatch):
     return requests
 
 
+def test_ctrl_c_stops_sequential_confirmation(controlled, run_interrupted_cli):
+    run_interrupted_cli(
+        ["scan", TARGET, *OPTIONS],
+        controlled,
+        "Execute bounded sequential",
+        "\n\n",
+    )
+
+
+def test_default_sequential_all_conditional_requests_before_consent(controlled, consent_trace):
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "scan",
+            TARGET,
+            *OPTIONS,
+            "-H",
+            "Cookie: session=" + SECRET,
+        ],
+        input="\n\ny\n",
+    )
+    assert result.exit_code == 0, result.exception
+    confirmation = consent_trace.confirmation("Execute bounded sequential")
+    preview = confirmation.output.split("BOUNDED SEQUENTIAL OBJECT DISCOVERY", 1)[1]
+    requests = consent_trace.sent_after(confirmation)
+    assert len(requests) == 3
+    for request in requests:
+        assert_request_preview(preview, request.json_body)
+    assert "Maximum planned requests: 3" in preview
+    assert "only if baseline returns exact object" in preview
+    consent_trace.assert_private(SECRET)
+
+
 @pytest.mark.parametrize(
     "options",
     [
@@ -83,9 +117,9 @@ def test_invalid_cli_precedes_network(monkeypatch, options):
     "interactive,input_text,count",
     [
         (False, "", 0),
-        (True, "\nn\n\n", 0),
+        (True, "\n\nn\n", 0),
         (True, "\n\n\n", 0),
-        (True, "\ny\n\n", 3),
+        (True, "\n\ny\n", 3),
     ],
 )
 def test_cli_confirmation_reports_and_prior_request_invariance(
@@ -120,7 +154,7 @@ def test_cli_confirmation_reports_and_prior_request_invariance(
     )
     assert all(dict(item[2])["authorization"] == SECRET for item in controlled)
     assert SECRET not in after.output
-    assert "Active Mutation candidates" in after.output
+    assert "ACTIVE MUTATION CANDIDATES" in after.output
     assert after.output.count("Execute bounded sequential object discovery?") == int(interactive)
     assert "Execute these" not in after.output
     report = json.loads(next((tmp_path / "on").glob("*.json")).read_text())
@@ -150,7 +184,7 @@ def test_cli_confirmation_reports_and_prior_request_invariance(
 
 def test_decline_does_not_cancel_mutation_and_confirmation_is_separate(controlled, monkeypatch):
     monkeypatch.setattr(cli, "_interactive_stdin", lambda: True)
-    result = CliRunner().invoke(cli.app, ["scan", TARGET, *OPTIONS], input="\nn\n1\ny\n")
+    result = CliRunner().invoke(cli.app, ["scan", TARGET, *OPTIONS], input="1\ny\n\nn\n")
     assert result.exit_code == 0, (result.exception, result.output)
     payloads = [json.loads(item[3]) for item in controlled if item[0] == "POST"]
     assert sum(item["query"].startswith("mutation") for item in payloads) == 1
@@ -221,6 +255,8 @@ def test_direct_reports_console_and_ai_exclusion(phase_ten_scan, monkeypatch, su
 
 
 def test_redirect_header_scope_and_fresh_cookies(phase_ten_scan, monkeypatch):
+    from gqlsleuth.infrastructure.redirect_consent import RedirectConsent
+
     safe = phase_ten_scan(SDL)[0]
     requests = []
 
@@ -233,8 +269,9 @@ def test_redirect_header_scope_and_fresh_cookies(phase_ten_scan, monkeypatch):
                 return httpx.Response(307, headers={"location": "/same"})
             assert request.headers["cookie"] == "session=" + SECRET
             return httpx.Response(307, headers={"location": "https://other.example/graphql"})
-        assert "authorization" not in request.headers and "cookie" not in request.headers
-        assert "x-api-key" not in request.headers
+        assert request.headers["authorization"] == SECRET
+        assert request.headers["cookie"] == "session=" + SECRET
+        assert request.headers["x-api-key"] == SECRET
         identifier = json.loads(request.content)["variables"]["id"]
         return httpx.Response(
             200,
@@ -257,7 +294,8 @@ def test_redirect_header_scope_and_fresh_cookies(phase_ten_scan, monkeypatch):
                 ("Authorization", SECRET),
                 ("Cookie", "session=" + SECRET),
                 ("X-API-Key", SECRET),
-            )
+            ),
+            redirect_consent=RedirectConsent(lambda _: True),
         ),
     )
     assert result.attempted_request_count == 3
@@ -272,7 +310,7 @@ def test_redirect_header_scope_and_fresh_cookies(phase_ten_scan, monkeypatch):
 def test_cli_ai_call_count_unchanged(controlled, monkeypatch):
     calls = []
 
-    def interpret(result):
+    def interpret(result, **options):
         calls.append(build_ai_context(result))
         return None
 
@@ -280,6 +318,6 @@ def test_cli_ai_call_count_unchanged(controlled, monkeypatch):
     monkeypatch.setattr(cli, "render_ai", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli, "_interactive_stdin", lambda: True)
     before = CliRunner().invoke(cli.app, ["scan", TARGET, "--mode", "active", "--ai"], input="\n\n")
-    after = CliRunner().invoke(cli.app, ["scan", TARGET, *OPTIONS, "--ai"], input="\ny\n\n")
+    after = CliRunner().invoke(cli.app, ["scan", TARGET, *OPTIONS, "--ai"], input="\n\ny\n")
     assert before.exit_code == after.exit_code == 0, (before.exception, after.exception)
     assert len(calls) == 2 and calls[0].operations == calls[1].operations

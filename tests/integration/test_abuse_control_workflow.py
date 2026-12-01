@@ -9,6 +9,7 @@ from graphql import OperationDefinitionNode, parse
 from typer.testing import CliRunner
 
 from fixtures.cli_output import plain_cli_output
+from fixtures.consent_preview import assert_request_preview
 from fixtures.phase27_target import response_for
 from gqlsleuth import cli
 from gqlsleuth.infrastructure.http import HttpClient
@@ -19,9 +20,10 @@ SECRET = "PHASE27_CLI_HEADER_CANARY"
 
 
 @pytest.fixture
-def controlled(monkeypatch):
+def controlled(monkeypatch, request):
     requests = []
     counts = Counter()
+    scenario = getattr(request, "param", "none")
 
     def factory(**kwargs):
         def handler(request):
@@ -31,7 +33,7 @@ def controlled(monkeypatch):
                 operation = parse(payload["query"]).definitions[0]
                 assert isinstance(operation, OperationDefinitionNode)
                 counts[operation.selection_set.selections[0].name.value] += 1
-            status, body = response_for(request.method, payload)
+            status, body = response_for(request.method, payload, scenario=scenario)
             return httpx.Response(status, json=body)
 
         return httpx.MockTransport(handler)
@@ -41,6 +43,47 @@ def controlled(monkeypatch):
     monkeypatch.setattr(cli, "_run_multiplicity_stage", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli, "_run_depth_stage", lambda *args, **kwargs: None)
     return requests, counts
+
+
+@pytest.mark.parametrize("mutation", [False, True])
+def test_default_replay_exact_request_before_consent(controlled, consent_trace, mutation):
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "scan",
+            TARGET,
+            *OPTIONS,
+            "-H",
+            "X-API-Key: " + SECRET,
+        ],
+        input="2\ny\n1\ny\n" if mutation else "\n1\ny\n",
+    )
+    assert result.exit_code == 0, result.exception
+    confirmation = consent_trace.confirmation("Execute rate limiting")
+    selection = consent_trace.selection_before("Select one operation", confirmation)
+    selected = confirmation.output[len(selection.output) :]
+    requests = consent_trace.sent_after(confirmation)
+    count = 3 if mutation else 5
+    assert len(requests) == count
+    assert f"Planned repeats: {count}." in selected
+    for request in requests:
+        assert_request_preview(selected, request.json_body)
+    if mutation:
+        assert "WARNING: This exact Mutation will be repeated up to 3 times" in selected
+    consent_trace.assert_private(SECRET)
+
+
+@pytest.mark.parametrize(
+    "prompt_hint,input_text",
+    [
+        ("Select one operation", "\n"),
+        ("Execute rate limiting", "\n1\n"),
+    ],
+)
+def test_ctrl_c_stops_abuse_control_interaction(
+    controlled, run_interrupted_cli, prompt_hint, input_text
+):
+    run_interrupted_cli(["scan", TARGET, *OPTIONS], controlled[0], prompt_hint, input_text)
 
 
 @pytest.mark.parametrize(
@@ -155,7 +198,9 @@ def test_phase27_does_not_add_ai_calls(controlled, monkeypatch):
     calls = []
     monkeypatch.setattr(cli, "_interactive_stdin", lambda: True)
     monkeypatch.setattr(
-        cli, "interpret_completed_scan", lambda result: calls.append(build_ai_context(result))
+        cli,
+        "interpret_completed_scan",
+        lambda result, **options: calls.append(build_ai_context(result)),
     )
     monkeypatch.setattr(cli, "render_ai", lambda *args, **kwargs: None)
     result = CliRunner().invoke(cli.app, ["scan", TARGET, *OPTIONS, "--ai"], input="\n1\ny\n")
@@ -170,3 +215,28 @@ def test_help_exposes_only_fixed_budget_flag():
     assert "--repeat-count" not in plain_cli_output(
         result.output
     ) and "--rate-limit-count" not in plain_cli_output(result.output)
+
+
+@pytest.mark.parametrize("controlled", ["signature"], indirect=True)
+def test_signature_failure_is_not_offered_for_repetition_and_reports_remain_valid(
+    controlled, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(cli, "_interactive_stdin", lambda: True)
+    result = CliRunner().invoke(
+        cli.app,
+        ["scan", TARGET, *OPTIONS, "-f", "json,markdown,html", "-o", str(tmp_path)],
+        input="2\ny\n\n",  # Execute generic login once, then skip the remaining Query candidate.
+    )
+    assert result.exit_code == 0, (result.exception, result.output)
+    assert controlled[1]["login"] == 1 and controlled[1]["search"] == 1
+    assert "Execute rate limiting / abuse-control validation?" not in result.output
+    report = json.loads(next(tmp_path.glob("*.json")).read_text(encoding="utf-8"))
+    review = report["rate_limiting_abuse_controls"]
+    assert [item["operation"]["name"] for item in review["candidates"]] == ["search"]
+    assert review["attempted_request_count"] == 0
+    assert not review["findings"] and not review["attempts"]
+    assert not any(e["evidence_type"] == "abuse_control_probe" for e in report["evidence"])
+    for suffix in ("md", "html"):
+        text = next(tmp_path.glob("*." + suffix)).read_text(encoding="utf-8")
+        assert text.count("Safety Notice") == 1
+        assert "Rate Limiting" in text[: text.index("Safety Notice")]

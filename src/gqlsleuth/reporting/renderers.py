@@ -12,10 +12,18 @@ from uuid import UUID
 from jinja2 import Environment, PackageLoader, StrictUndefined, TemplateError
 from pydantic import BaseModel, JsonValue
 
+from gqlsleuth.ai.models import AIInterpretationResult, AIOperation
 from gqlsleuth.domain.exceptions import ReportingError
 from gqlsleuth.reporting.differential import differential_sections
-from gqlsleuth.reporting.models import DifferentialReportContext, ReportContext, ReportFormat
+from gqlsleuth.reporting.endpoint_context import group_endpoint_context
+from gqlsleuth.reporting.models import (
+    DifferentialReportContext,
+    EndpointReport,
+    ReportContext,
+    ReportFormat,
+)
 from gqlsleuth.reporting.presentation import human_sections
+from gqlsleuth.reporting.scaling import bound_section
 
 
 def render_report(context: ReportContext | DifferentialReportContext, format: ReportFormat) -> str:
@@ -51,7 +59,9 @@ def render_report(context: ReportContext | DifferentialReportContext, format: Re
             if isinstance(context, DifferentialReportContext)
             else human_sections(context)
         )
-        return environment.get_template(name).render(sections=sections)
+        return environment.get_template(name).render(
+            sections=tuple(group_endpoint_context(bound_section(section)) for section in sections)
+        )
     except (TemplateError, OSError, TypeError, ValueError, RecursionError) as error:
         raise ReportingError(
             f"Could not render {format} report: {type(error).__name__}."
@@ -71,11 +81,18 @@ def _json_value(value: object) -> JsonValue:
         return str(value)
     if isinstance(value, BaseModel):
         # Serialize declared fields directly to retain subclass evidence fields and raw bytes.
-        return {name: _json_value(getattr(value, name)) for name in type(value).model_fields}
+        return {
+            name: _json_value(getattr(value, name))
+            for name in type(value).model_fields
+            if not (isinstance(value, AIOperation) and name == "schema_structure")
+        }
     if is_dataclass(value) and not isinstance(value, type):
         return {
             field.name: _json_value(getattr(value, field.name))
             for field in fields(value)
+            if not (isinstance(value, EndpointReport) and field.name == "recovery")
+            if not (isinstance(value, ReportContext) and field.name == "ai_endpoint_urls")
+            if not (isinstance(value, AIInterpretationResult) and field.name == "withheld_fields")
             if not (
                 isinstance(value, (ReportContext, DifferentialReportContext))
                 and field.name
@@ -114,9 +131,10 @@ def _brief(value: str) -> str:
     return value if len(value) <= 600 else value[:600] + "… (see JSON for full text)"
 
 
-def _markdown_text(value: str) -> str:
+def _markdown_text(value: str, truncate: bool = True) -> str:
     # Text is not Markdown authored by the target. Escape formatting and inline HTML.
-    text = html.escape(_brief(value), quote=False).replace("\n", " ").replace("\r", " ")
+    text = html.escape(_brief(value) if truncate else value, quote=False)
+    text = text.replace("\n", " ").replace("\r", " ")
     return re.sub(r"([\\`*_{}\[\]()#+.!|>~-])", r"\\\1", text)
 
 

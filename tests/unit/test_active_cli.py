@@ -1,16 +1,21 @@
 """Offline terminal selection, one-confirmation, and non-interactive Active Mode tests."""
 
 import json
+from io import StringIO
 
 import httpx
 import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
 import gqlsleuth.cli as cli
+from fixtures.cli_output import plain_cli_output
+from fixtures.consent_preview import assert_request_preview
 from gqlsleuth.application.active_execution import execute_selected_mutations
 from gqlsleuth.domain.active import MutationDecision
 from gqlsleuth.domain.models import ScanMode
 from gqlsleuth.infrastructure.http import HttpClient
+from gqlsleuth.presentation.console import CONSOLE_THEME
 
 
 @pytest.fixture
@@ -41,7 +46,7 @@ def active_cli(phase_ten_scan, monkeypatch):
 
 def _invoke(input="", mode="active"):
     return CliRunner().invoke(
-        cli.app, ["scan", "https://example.com", "--mode", mode], input="\n" + input
+        cli.app, ["scan", "https://example.com", "--mode", mode], input=input + "\n\n"
     )
 
 
@@ -54,8 +59,52 @@ def test_safe_never_enters_mutation_stage_or_prompts(active_cli, monkeypatch):
     monkeypatch.setattr(cli.typer, "confirm", unexpected)
     result = _invoke(mode="safe")
     assert result.exit_code == 0
-    assert "Active Mutation candidates" not in result.stdout
+    assert "ACTIVE MUTATION CANDIDATES" not in result.stdout
+    assert "PRE-ACTIVE CONTEXT" not in result.stdout
     assert active_cli == ([], [])
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_pre_active_context_precedes_previews_and_every_prompt(active_cli, monkeypatch, verbose):
+    stream = StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=stream, width=100, theme=CONSOLE_THEME))
+    prompt_calls = []
+
+    def check_context(function):
+        def checked(*args, **kwargs):
+            text = plain_cli_output(stream.getvalue(), normalize_whitespace=True)
+            assert "PRE-ACTIVE CONTEXT" in text
+            assert "Target: https://example.com/graphql" in text
+            assert "Mode: ACTIVE" in text
+            assert "GraphQL endpoint: https://example.com/graphql" in text
+            assert "Introspection ENABLED" in text
+            assert "Queries 2" in text and "Mutations 6" in text and "Subscriptions 0" in text
+            assert "GQLSLEUTH ASSESSMENT" not in text
+            prompt_calls.append(args[0])
+            return function(*args, **kwargs)
+
+        return checked
+
+    monkeypatch.setattr(cli.typer, "prompt", check_context(cli.typer.prompt))
+    monkeypatch.setattr(cli.typer, "confirm", check_context(cli.typer.confirm))
+    options = ["scan", "https://example.com", "--mode", "active"]
+    if verbose:
+        options.append("--verbose")
+    result = CliRunner().invoke(cli.app, options, input="1\ny\n\n")
+    assert result.exit_code == 0, result.exception
+    assert prompt_calls and "Select Mutations" in prompt_calls[0]
+    assert len(active_cli[0]) == 1
+    text = plain_cli_output(stream.getvalue())
+    assert text.count("PRE-ACTIVE CONTEXT") == 1
+    assert (
+        text.index("PRE-ACTIVE CONTEXT")
+        < text.index("ACTIVE MUTATION CANDIDATES")
+        < text.index("ACTIVE QUERY-SHAPE CANDIDATES")
+        < text.index("GQLSLEUTH ASSESSMENT")
+    )
+    context = text.split("PRE-ACTIVE CONTEXT", 1)[1].split("ACTIVE MUTATION CANDIDATES", 1)[0]
+    assert "Mutations, Query-Shape" in context
+    assert "FINDINGS" not in context and "SECURITY VALIDATION" not in context
 
 
 def test_empty_selection_displays_previews_and_executes_none(active_cli):
@@ -63,16 +112,16 @@ def test_empty_selection_displays_previews_and_executes_none(active_cli):
     assert result.exit_code == 0
     output = " ".join(result.stdout.split())
     assert "ACTIVE mode" in output
-    assert "Active Mutation candidates" in output
+    assert "ACTIVE MUTATION CANDIDATES" in output
     assert "BLOCKED SAFETY deleteUser" in output
     assert "Destructive action token(s): delete" in output
     assert "mutation ($id: ID!)" in output
     assert 'Variables: {"id": "1"}' in output
     assert "Execute these" not in output
-    assert "Mutation Execution" not in output
+    assert "MUTATION EXECUTION" not in output
     assert active_cli[0] == []
     assert active_cli[1][0].selected_indices == ()
-    preview_output = result.stdout.split("Active Mutation candidates:")[1].split(
+    preview_output = result.stdout.split("ACTIVE MUTATION CANDIDATES:")[1].split(
         "Select Mutations"
     )[0]
     assert preview_output.count("Endpoint: https://example.com/graphql") == 1
@@ -89,7 +138,7 @@ def test_selected_batch_is_rendered_then_confirmed_exactly_once(active_cli, phas
     assert result.exit_code == 0
     assert result.stdout.count("Execute these 2 selected Mutations?") == 1
     assert result.stdout.count("Select Mutations to execute") == 1
-    selected_output = result.stdout.split("Selected Mutations:")[1].split("Execute these")[0]
+    selected_output = result.stdout.split("SELECTED MUTATIONS:")[1].split("Execute these")[0]
     assert "WARNING: These operations may modify application state." in selected_output
     assert selected_output.count("Endpoint: https://example.com/graphql") == 1
     for index in indices:
@@ -112,6 +161,24 @@ def test_declined_or_default_confirmation_executes_zero(active_cli, answer):
     assert not active_cli[1][0].confirmed
     assert any(item.decision is MutationDecision.DECLINED for item in active_cli[1][0].executions)
     assert active_cli[1][0].execution_evidence == ()
+
+
+def test_default_exact_selected_mutation_batch_at_confirmation(active_cli, consent_trace):
+    result = _invoke("2,1\ny\n")
+    assert result.exit_code == 0, result.exception
+    confirmation = consent_trace.confirmation("selected Mutations?")
+    selection = consent_trace.selection_before("Select Mutations", confirmation)
+    selected = confirmation.output.split("SELECTED MUTATIONS:", 1)[1]
+    assert confirmation.text == "Execute these 2 selected Mutations?"
+    requests = consent_trace.sent_after(confirmation)
+    assert len(requests) == len(active_cli[0]) == 2
+    positions = []
+    for request in requests:
+        assert_request_preview(selection.output, request.json_body)
+        assert_request_preview(selected, request.json_body)
+        positions.append(selected.index(request.json_body["query"]))
+    assert positions == sorted(positions)
+    assert "WARNING: These operations may modify application state." in selected
 
 
 def test_noninteractive_stdin_never_prompts_or_consumes_piped_confirmation(active_cli, monkeypatch):
@@ -206,11 +273,11 @@ def test_interrupted_selection_or_confirmation_fails_closed(active_cli, monkeypa
 
     monkeypatch.setattr(cli.typer, stage, interrupted)
     result = _invoke("1\n")
-    assert result.exit_code == 0
-    assert "cancelled" in result.stdout
-    assert active_cli[0] == []
-    assert not active_cli[1][0].confirmed
-    assert active_cli[1][0].execution_evidence == ()
+    assert result.exit_code == 130
+    assert result.stdout.count("Scan cancelled by user.") == 1
+    assert active_cli == ([], [])
+    assert "GQLSLEUTH ASSESSMENT" not in result.stdout
+    assert "Traceback" not in result.stdout
 
 
 @pytest.mark.parametrize("flag", ["--authorized", "--yes", "--force"])

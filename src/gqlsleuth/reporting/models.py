@@ -28,6 +28,7 @@ from gqlsleuth.domain.sequential_discovery import SequentialDiscoveryResult
 from gqlsleuth.domain.subscriptions import SubscriptionSecurityResult
 from gqlsleuth.infrastructure.http import HttpResponse
 from gqlsleuth.presentation.object_lookup import ObjectLookupFollowUpHint
+from gqlsleuth.presentation.recovery import RecoveryPresentation
 
 
 class ReportFormat(StrEnum):
@@ -47,6 +48,18 @@ class EndpointReport:
     introspection_reason: str | None
     schema_summary: SchemaSummary | None
     analyzed_operation_count: int | None
+    minimal_introspection_status: str | None = None
+    schema_retrieval_status: str | None = None
+    schema_retrieval_category: str | None = None
+    schema_retrieval_reason: str | None = None
+    schema_retrieval_summary: str | None = None
+    # Transient human projection. Canonical schema 2 retains the existing facts/evidence fields.
+    recovery: RecoveryPresentation | None = None
+
+    @property
+    def observed_introspection_status(self) -> str | None:
+        """Prefer the probe fact; older report projections retain their legacy status."""
+        return self.minimal_introspection_status or self.introspection_status
 
 
 @dataclass(frozen=True)
@@ -128,6 +141,9 @@ class ReportContext:
     file_upload_security: FileUploadSecurityResult | None = None
     federation_security: FederationSecurityResult | None = None
     subscription_security: SubscriptionSecurityResult | None = None
+    # Human-only join, taken from the same retained analysis order used by AIContext.
+    # Never serialized into canonical JSON or sent to the model.
+    ai_endpoint_urls: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)

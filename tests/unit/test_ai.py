@@ -8,10 +8,16 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 
-from fixtures.ai_response import security_answer_fields
+from fixtures.ai_response import reference_items, security_answer_fields
 from gqlsleuth.ai.context import build_ai_context, serialize_context
-from gqlsleuth.ai.models import MAX_AI_OPERATIONS, MAX_CONTEXT_BYTES, AIAnalysisStatus
-from gqlsleuth.ai.prompt import execution_summary, validate_interpretation
+from gqlsleuth.ai.models import (
+    MAX_AI_OPERATIONS,
+    MAX_CONTEXT_BYTES,
+    AIAnalysisStatus,
+    AIServiceError,
+    AIValidationError,
+)
+from gqlsleuth.ai.prompt import build_response_schema, execution_summary, validate_interpretation
 from gqlsleuth.application.active_execution import (
     execute_selected_mutations,
     prepare_active_mutations,
@@ -28,21 +34,7 @@ from gqlsleuth.reporting.renderers import render_report
 
 
 def answer(context):
-    operation = context.operations[0].operation if context.operations else None
-    return {
-        **security_answer_fields(context),
-        "scan_summary": {"text": execution_summary(context), "operations": []},
-        "operation_review": [
-            {
-                "operation": operation,
-                "explanation": "The apparent role needs manual review against the schema; "
-                "only the recorded execution outcome is known.",
-            }
-        ]
-        if operation
-        else [],
-        "limitations": [{"text": "No vulnerability is confirmed.", "operations": []}],
-    }
+    return security_answer_fields(context)
 
 
 def envelope(content):
@@ -56,6 +48,101 @@ def envelope(content):
             "thinking": "THINKING_CANARY_DO_NOT_KEEP",
         },
     }
+
+
+def test_generation_schema_uses_exact_supplied_refs_and_does_not_mutate_context(completed):
+    context = build_ai_context(completed)
+    before = serialize_context(context)
+    schema = build_response_schema(context)
+    definitions = schema["$defs"]
+    refs = [o.operation for o in context.operations]
+    assert definitions["AIOperationInterpretation"]["properties"]["operation"]["enum"] == refs
+    assert definitions["AIOperationReference"]["properties"]["ref"]["enum"] == refs
+    assert serialize_context(context) == before
+    assert build_response_schema(context) == schema
+
+
+def test_empty_reference_sets_produce_empty_sections_without_invented_refs(completed):
+    context = build_ai_context(completed).model_copy(
+        update={"operations": (), "security_facts": ()}
+    )
+    schema = build_response_schema(context)
+    for section in (
+        "operation_interpretations",
+        "review_insights",
+    ):
+        assert schema["properties"][section]["maxItems"] == 0
+    for name in ("AISummaryInterpretation", "AIInterpretiveLimitation"):
+        assert schema["$defs"][name]["properties"]["references"]["maxItems"] == 0
+    # Building an empty schema must not modify the next populated request.
+    assert build_response_schema(build_ai_context(completed))["properties"][
+        "operation_interpretations"
+    ]["maxItems"] == len(build_ai_context(completed).operations)
+
+
+@pytest.mark.parametrize(
+    "change,stage,code",
+    [
+        ("malformed", "json", "invalid_json"),
+        ("schema", "schema", "invalid_schema"),
+        ("bare_name", "reference", "unknown_operation_reference"),
+        ("unknown_fact", "reference", "invalid_security_references"),
+        ("summary", "reference", "incomplete_operation_interpretation_set"),
+    ],
+)
+def test_validation_diagnostics_are_safe_and_never_retry(completed, change, stage, code):
+    context = build_ai_context(completed)
+    payload = answer(context)
+    if change == "schema":
+        payload["MODEL_OUTPUT_CANARY"] = "PRIVATE_CANARY"
+    elif change == "bare_name":
+        # Reproduced with real qwen3: valid typed JSON, but bare names instead of refs.
+        payload["operation_interpretations"][0]["operation"] = context.operations[0].name
+    elif change == "unknown_fact":
+        payload["summary_interpretation"]["references"] = reference_items(
+            security_facts=["SF99999"]
+        )
+    elif change == "summary":
+        payload["operation_interpretations"].pop()
+    content = "{PRIVATE_CANARY" if change == "malformed" else json.dumps(payload)
+    with pytest.raises(AIValidationError) as caught:
+        validate_interpretation(content, context)
+    assert (caught.value.stage, caught.value.code) == (stage, code)
+    assert "CANARY" not in str(caught.value)
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json=envelope(content))
+
+    client = OllamaClient(transport=httpx.MockTransport(handler))
+    with pytest.raises(AIServiceError) as service_error:
+        client.interpret(context)
+    assert service_error.value.code == code
+    assert service_error.value.__cause__.stage == stage
+    assert len(calls) == 1
+    assert "CANARY" not in str(service_error.value)
+
+
+@pytest.mark.parametrize("thinking", [None, "", "<think>PRIVATE_REASONING_CANARY</think>"])
+def test_final_content_is_validated_independently_of_thinking_metadata(completed, thinking):
+    context = build_ai_context(completed)
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        outgoing = json.loads(request.content)
+        assert outgoing["format"] == build_response_schema(context)
+        assert outgoing["think"] is False and outgoing["stream"] is False
+        result = envelope(json.dumps(answer(context)))
+        result["message"]["thinking"] = thinking
+        return httpx.Response(200, json=result)
+
+    result = interpret_completed_scan(
+        completed, client=OllamaClient(transport=httpx.MockTransport(handler))
+    )
+    assert result.status is AIAnalysisStatus.SUCCESS and len(calls) == 1
+    assert "PRIVATE_REASONING_CANARY" not in str(result)
 
 
 @pytest.fixture
@@ -260,24 +347,16 @@ def test_canaries_are_excluded_from_exact_ollama_request_by_construction(complet
         assert payload["stream"] is False
         assert payload["think"] is False
         assert payload["messages"][1]["content"] == serialize_context(build_ai_context(active))
-        assert payload["format"]["properties"]["scan_summary"]["properties"]["text"]["enum"] == [
-            execution_summary(build_ai_context(active))
-        ]
         assert set(payload["format"]["properties"]) == {
-            "scan_summary",
-            "operation_review",
+            "summary_interpretation",
+            "operation_interpretations",
+            "review_insights",
             "limitations",
-            "security_summary",
-            "security_fact_reviews",
-            "control_observations",
-            "cross_capability_insights",
         }
         prompt = payload["messages"][0]["content"]
-        assert "operation_review: Write one concise paragraph per operation" in prompt
-        assert "recorded outcome, reason for attention and non-destructive manual review" in prompt
-        assert "Express priority only as" in prompt
-        assert "CRITICAL-interest, HIGH-interest, MEDIUM-interest" in prompt
-        assert "never 'this operation is CRITICAL'" in prompt
+        assert "Analyze EVERY supplied operation exactly once" in prompt
+        assert "one specific non-destructive manual follow-up" in prompt
+        assert "Review interest is" in prompt and "not severity" in prompt
         assert "review_focus" not in prompt
         assert "operation_explanations" not in prompt
         assert "manual_review_suggestions" not in prompt
@@ -299,8 +378,8 @@ def test_canaries_are_excluded_from_exact_ollama_request_by_construction(complet
 @pytest.mark.parametrize(
     "section",
     [
-        "scan_summary",
-        "operation_review",
+        "summary_interpretation",
+        "operation_interpretations",
         "limitations",
     ],
 )
@@ -308,12 +387,14 @@ def test_unknown_operation_references_reject_the_whole_response(completed, secti
     context = build_ai_context(completed)
     payload = answer(context)
     invented = "endpoint_1/mutation/totallyInventedAdminBackdoor"
-    if section == "scan_summary":
-        payload[section]["operations"] = [invented]
-    elif section == "operation_review":
+    if section == "summary_interpretation":
+        payload[section]["references"] = reference_items([invented])
+    elif section == "operation_interpretations":
         payload[section][0]["operation"] = invented
     else:
-        payload[section][0]["operations"] = [invented]
+        payload[section] = [
+            {"text": "Review scope.", "references": reference_items([invented], [])}
+        ]
     client = OllamaClient(
         transport=httpx.MockTransport(
             lambda request: httpx.Response(200, json=envelope(json.dumps(payload)))
@@ -344,11 +425,11 @@ def test_output_structure_is_strict_and_bounded(completed, change):
     if change == "extra":
         payload["execute_mutations"] = True
     elif change == "long_text":
-        payload["scan_summary"]["text"] = "x" * 601
+        payload["summary_interpretation"]["text"] = "x" * 801
     elif change == "too_many":
-        payload["operation_review"] *= 11
+        payload["operation_interpretations"] *= 11
     else:
-        payload["scan_summary"]["text"] = 42
+        payload["summary_interpretation"]["text"] = 42
     with pytest.raises(ValueError):
         validate_interpretation(json.dumps(payload), context)
 
@@ -358,21 +439,21 @@ def test_output_structure_is_strict_and_bounded(completed, change):
     [
         "missing",
         "review_focus",
-        "operation_explanations",
+        "operation_interpretations",
         "manual_review_suggestions",
         "long_text",
         "too_many",
     ],
 )
-def test_operation_review_replaces_obsolete_fields_and_retains_bounds(completed, change):
+def test_operation_interpretations_replaces_obsolete_fields_and_retains_bounds(completed, change):
     context = build_ai_context(completed)
     payload = answer(context)
     if change == "missing":
-        del payload["operation_review"]
+        del payload["operation_interpretations"]
     elif change == "long_text":
-        payload["operation_review"][0]["explanation"] = "x" * 601
+        payload["operation_interpretations"][0]["interpretation"] = "x" * 601
     elif change == "too_many":
-        payload["operation_review"] *= 11
+        payload["operation_interpretations"] *= 11
     else:
         payload[change] = []
     with pytest.raises(ValueError):
@@ -383,7 +464,12 @@ def test_operation_review_replaces_obsolete_fields_and_retains_bounds(completed,
     "failure, expected, code",
     [
         ("connection", AIAnalysisStatus.UNAVAILABLE, "connection_failed"),
+        ("connect_timeout", AIAnalysisStatus.UNAVAILABLE, "connection_failed"),
         ("timeout", AIAnalysisStatus.UNAVAILABLE, "timeout"),
+        ("read", AIAnalysisStatus.UNAVAILABLE, "transport_failed"),
+        ("write", AIAnalysisStatus.UNAVAILABLE, "transport_failed"),
+        ("protocol", AIAnalysisStatus.UNAVAILABLE, "transport_failed"),
+        ("request", AIAnalysisStatus.UNAVAILABLE, "transport_failed"),
         ("missing_model", AIAnalysisStatus.UNAVAILABLE, "model_not_found"),
         ("http", AIAnalysisStatus.HTTP_ERROR, "http_error"),
         ("redirect", AIAnalysisStatus.HTTP_ERROR, "http_error"),
@@ -391,11 +477,11 @@ def test_operation_review_replaces_obsolete_fields_and_retains_bounds(completed,
         ("oversized", AIAnalysisStatus.INVALID_RESPONSE, "invalid_response"),
         ("nested_envelope", AIAnalysisStatus.INVALID_RESPONSE, "invalid_response"),
         ("nested_valid_envelope", AIAnalysisStatus.INVALID_RESPONSE, "invalid_response"),
-        ("nested_content", AIAnalysisStatus.INVALID_RESPONSE, "invalid_response"),
+        ("nested_content", AIAnalysisStatus.INVALID_RESPONSE, "invalid_json"),
         ("nested_404", AIAnalysisStatus.HTTP_ERROR, "http_error"),
     ],
 )
-def test_adapter_failures_are_nonfatal_without_retry_or_raw_error_leaks(
+def test_adapter_failures_are_nonfatal_with_content_only_regeneration(
     completed, failure, expected, code
 ):
     calls = []
@@ -403,10 +489,17 @@ def test_adapter_failures_are_nonfatal_without_retry_or_raw_error_leaks(
 
     def handler(request):
         calls.append(request)
-        if failure == "connection":
-            raise httpx.ConnectError("SECRET error dump", request=request)
-        if failure == "timeout":
-            raise httpx.ReadTimeout("SECRET error dump", request=request)
+        transport_errors = {
+            "connection": httpx.ConnectError,
+            "connect_timeout": httpx.ConnectTimeout,
+            "timeout": httpx.ReadTimeout,
+            "read": httpx.ReadError,
+            "write": httpx.WriteError,
+            "protocol": httpx.RemoteProtocolError,
+            "request": httpx.RequestError,
+        }
+        if failure in transport_errors:
+            raise transport_errors[failure]("SECRET error dump", request=request)
         if failure == "missing_model":
             return httpx.Response(404, json={"error": 'model "qwen3:8b" not found SECRET'})
         if failure == "http":
@@ -434,13 +527,70 @@ def test_adapter_failures_are_nonfatal_without_retry_or_raw_error_leaks(
     )
     assert result.status is expected
     assert result.error_code == code
-    assert len(calls) == 1
+    http_status = {"http": 500, "redirect": 307, "nested_404": 404}.get(failure)
+    messages = {
+        "connection_failed": "Could not connect to local Ollama.",
+        "timeout": "Local Ollama inference timed out.",
+        "transport_failed": (
+            "Local Ollama request failed or the service became unavailable during inference."
+        ),
+        "model_not_found": "qwen3:8b is not available locally.",
+        "http_error": f"Local Ollama returned HTTP {http_status}.",
+        "invalid_response": "Local Ollama returned an invalid structured interpretation.",
+        "invalid_json": "Local Ollama returned an invalid structured interpretation.",
+    }
+    content_failure = expected is AIAnalysisStatus.INVALID_RESPONSE
+    assert result.error_message == (
+        "AI assistance could not produce a valid interpretation after 10 attempts."
+        if content_failure
+        else messages[code]
+    )
+    assert len(calls) == (10 if content_failure else 1)
     assert result.interpretation is None
     assert "SECRET" not in str(result)
     assert completed == before
 
 
-@pytest.mark.parametrize("seconds", [0, -1, float("inf"), float("nan"), 181])
+@pytest.mark.parametrize("error_type", [httpx.ReadError, httpx.RemoteProtocolError])
+def test_connection_lost_while_reading_response_is_a_nonfatal_transport_failure(
+    completed, error_type
+):
+    before = deepcopy(completed)
+    calls = []
+
+    class InterruptedResponse(httpx.SyncByteStream):
+        closed = False
+
+        def __iter__(self):
+            yield b'{"message":{"content":"PRIVATE_PARTIAL_REPLY'
+            raise error_type("PRIVATE_TRANSPORT_DETAIL")
+
+        def close(self):
+            self.closed = True
+
+    stream = InterruptedResponse()
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, stream=stream)
+
+    result = interpret_completed_scan(
+        completed, client=OllamaClient(transport=httpx.MockTransport(handler))
+    )
+    assert result.status is AIAnalysisStatus.UNAVAILABLE
+    assert result.error_code == "transport_failed"
+    assert result.error_message == (
+        "Local Ollama request failed or the service became unavailable during inference."
+    )
+    assert result.interpretation is None
+    assert "PRIVATE" not in str(result)
+    assert "OOM" not in str(result)
+    assert len(calls) == 1
+    assert stream.closed
+    assert completed == before
+
+
+@pytest.mark.parametrize("seconds", [0, -1, float("inf"), float("-inf"), float("nan")])
 def test_inference_timeout_must_remain_finite_and_bounded(seconds):
     with pytest.raises(ValueError):
         OllamaClient(timeout_seconds=seconds)
@@ -449,7 +599,7 @@ def test_inference_timeout_must_remain_finite_and_bounded(seconds):
 def test_ai_reports_are_additive_escaped_and_exclude_thinking(completed, monkeypatch):
     context = build_ai_context(completed)
     payload = answer(context)
-    payload["operation_review"][0]["explanation"] = (
+    payload["operation_interpretations"][0]["interpretation"] = (
         '<script>alert("test")</script> Model interpretation.'
     )
     client = OllamaClient(
@@ -476,14 +626,13 @@ def test_ai_reports_are_additive_escaped_and_exclude_thinking(completed, monkeyp
         assert "THINKING_CANARY" not in rendered
         if format is not ReportFormat.JSON:
             assert "AI-Assisted Interpretation" in rendered
-            assert "Model-generated interpretation" in rendered.replace("\\-", "-")
+            assert "AI-generated interpretation" in rendered.replace("\\-", "-")
             assert "AI-Assisted Interpretation" not in render_report(before, format)
             assert "Operation Explanations" not in rendered
             assert "Manual Review Suggestions" not in rendered
             assert "Review Focus" not in rendered
             titles = (
-                "Execution Summary (validated facts)",
-                "Operation Review",
+                "Execution Summary (deterministic facts)",
                 "Limitations",
                 "Safety Notice",
             )
@@ -492,7 +641,8 @@ def test_ai_reports_are_additive_escaped_and_exclude_thinking(completed, monkeyp
             ai_section = ai_section.replace("\\(", "(").replace("\\)", ")")
             positions = [ai_section.index(title) for title in titles]
             assert positions == sorted(positions)
-            assert ai_section.count("Operation Review") == 1
+            assert rendered.count("Operation Review") == 1
+            assert "Operation Analysis" not in rendered
             assert "<script>" not in rendered
             assert "&lt;script&gt;" in rendered
 
@@ -528,7 +678,8 @@ def test_execution_summary_separates_attempts_success_errors_and_skips(mixed_que
     )
     assert execution_summary(context) == expected
     assert (
-        validate_interpretation(json.dumps(answer(context)), context).scan_summary.text == expected
+        "scan_summary"
+        not in validate_interpretation(json.dumps(answer(context)), context).model_dump()
     )
     # Summary totals must not be recounted from only the included operations.
     omitted = context.model_copy(
@@ -555,10 +706,12 @@ def test_execution_summary_separates_attempts_success_errors_and_skips(mixed_que
         "Query requests: 9 attempted; 9 SUCCESS.",
     ],
 )
-def test_false_execution_summary_is_rejected_without_retry(mixed_query_outcomes, claim):
+def test_false_execution_summary_is_rejected_after_bounded_regeneration(
+    mixed_query_outcomes, claim
+):
     context = build_ai_context(mixed_query_outcomes)
     payload = answer(context)
-    payload["scan_summary"]["text"] = claim
+    payload["scan_summary"] = {"text": claim, "operations": []}
     calls = []
 
     def handler(request):
@@ -570,7 +723,7 @@ def test_false_execution_summary_is_rejected_without_retry(mixed_query_outcomes,
     )
     assert result.status is AIAnalysisStatus.INVALID_RESPONSE
     assert result.interpretation is None
-    assert len(calls) == 1
+    assert len(calls) == 10
 
 
 @pytest.mark.parametrize(

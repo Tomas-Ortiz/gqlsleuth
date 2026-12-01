@@ -1,12 +1,23 @@
 # GQLSleuth Assessment
 
-{% macro render_section(section, level=2) %}
-{{ "#" * level }} {{ section.title }}
+{% macro heading(text, level) -%}
+{{ ('#' * level ~ ' ' ~ text) if level <= 6 else ('**' ~ text ~ '**') }}
+{%- endmacro %}
+{% macro render_section(section, level=2, ai=false) %}
+{% set ai = ai or section.title in ['AI-Assisted Interpretation', 'Operation Review'] %}
+{% if section.title %}
+{{ heading(section.title, level) }}
 
+{% endif %}
 {% for paragraph in section.paragraphs %}
 {{ paragraph | markdown_text }}
 
 {% endfor %}
+{% if section.endpoint %}
+{{ heading('Endpoint: ' ~ (section.endpoint | markdown_text), level + (1 if section.title else 0)) }}
+
+{% endif %}
+{% set entry_level = level + 1 + (1 if section.endpoint and section.title else 0) %}
 {% if section.rows %}
 | Metric | Value |
 | --- | --- |
@@ -24,26 +35,41 @@
 
 {% endif %}
 {% for entry in section.entries %}
-{{ "#" * (level + 1) }} {{ entry.title | markdown_text }}
+{% if entry.title %}
+{{ heading(entry.title | markdown_text, entry_level) }}
 
+{% endif %}
+{% if entry.execution %}
+{{ heading('Execution', entry_level + 1) }}
+
+{% endif %}
+{% if entry.details %}
 {% for label, value in entry.details %}
 - **{{ label | markdown_text }}:** {{ value | markdown_text }}
 {% endfor %}
 
+{% endif %}
 {% for paragraph in entry.paragraphs %}
-{{ paragraph | markdown_text }}
+{{ paragraph | markdown_text(not ai) }}
 
 {% endfor %}
+{% if entry.references %}
+**References:** {{ entry.references | map('markdown_text') | join(', ') }}
+
+{% endif %}
 {% for language, text in entry.code_blocks %}
 {{ text | fenced(language) }}
 
 {% endfor %}
 {% if entry.request_blocks %}
-{{ "#" * (level + 2) }} Request
+{{ heading('Request', entry_level + 1) }}
 
 {% for language, text in entry.request_blocks %}
 {% if language == 'json' %}
 Variables:
+
+{% elif language == 'graphql' %}
+GraphQL document:
 
 {% endif %}
 {{ text | fenced(language) }}
@@ -51,13 +77,17 @@ Variables:
 {% endfor %}
 {% endif %}
 {% if entry.response %}
-{{ "#" * (level + 2) }} Response
+{{ heading('Response', entry_level + 1) }}
+
+**Metadata**
 
 {% for label, value in entry.response.details %}
 - **{{ label }}:** {{ value | markdown_text }}
 {% endfor %}
 
 {% if entry.response.body is not none %}
+**Body**
+
 {% if entry.response.body.notice %}
 {{ entry.response.body.notice | markdown_text }}
 
@@ -73,11 +103,11 @@ No HTTP response was received; no server response body is available.
 {% endif %}
 {% endfor %}
 {% if not section.paragraphs and not section.rows and not section.entries and not section.table_rows and not section.children %}
-None recorded.
+*None recorded.*
 
 {% endif %}
 {% for child in section.children %}
-{{ render_section(child, [level + 1, 4] | min) }}
+{{ render_section(child, level + 1, ai) }}
 {% endfor %}
 {% endmacro %}
 {% for section in sections %}

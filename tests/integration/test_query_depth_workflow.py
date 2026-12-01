@@ -10,6 +10,7 @@ import pytest
 from rich.console import Console
 from typer.testing import CliRunner
 
+from fixtures.consent_preview import assert_request_preview
 from fixtures.phase18_target import SDL, is_depth_probe, response_for
 from gqlsleuth import cli
 from gqlsleuth.ai.context import build_ai_context
@@ -148,7 +149,7 @@ def depth_cli(phase_ten_scan, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "input,count", [("\n\n\n", 0), ("\n1\nn\n\n", 0), ("\n1\n\n\n", 0), ("\n1\ny\n\n", 1)]
+    "input,count", [("\n\n\n", 0), ("\n\n1\nn\n", 0), ("\n\n1\n\n", 0), ("\n\n1\ny\n", 1)]
 )
 def test_independent_cli_selection_and_unchanged_safe_sequence(depth_cli, input, count):
     safe = CliRunner().invoke(cli.app, ["scan", "https://example.com"])
@@ -160,9 +161,9 @@ def test_independent_cli_selection_and_unchanged_safe_sequence(depth_cli, input,
     assert len(depth_cli[0]) == count == len(depth_cli[1][0].evidence)
     assert depth_cli[2][0] == depth_cli[2][1]
     assert (
-        active.output.index("Active Query-Shape candidates")
-        < active.output.index("Active Query-Depth candidates")
-        < active.output.index("Active Mutation candidates")
+        active.output.index("ACTIVE MUTATION CANDIDATES")
+        < active.output.index("ACTIVE QUERY-SHAPE CANDIDATES")
+        < active.output.index("ACTIVE QUERY-DEPTH CANDIDATES")
     )
     assert active.output.count("selected active Query-Depth check?") <= 1
 
@@ -172,17 +173,43 @@ def test_cli_invalid_selection_can_be_cleared(depth_cli, invalid):
     result = CliRunner().invoke(
         cli.app,
         ["scan", "https://example.com", "--mode", "active"],
-        input="\n" + invalid + "\n\n\n",
+        input="\n\n" + invalid + "\n\n",
     )
     assert result.exit_code == 0 and "Choose an individual Query-Depth" in result.output
     assert not depth_cli[0]
+
+
+@pytest.mark.parametrize("raw_interrupt", [False, True])
+@pytest.mark.parametrize(
+    "prompt_hint,input_text,prior_requests",
+    [
+        ("Select Mutations", "", 0),
+        ("selected Mutations?", "1\n", 0),
+        ("Select active Query-Shape", "\n", 0),
+        ("selected active Query-Shape", "\n1\n", 0),
+        ("Select active Query-Depth", "\n\n", 0),
+        ("selected active Query-Depth", "\n\n1\n", 0),
+        ("Select active Query-Depth", "1\ny\n\n", 1),
+    ],
+)
+def test_ctrl_c_stops_active_pipeline(
+    depth_cli, run_interrupted_cli, prompt_hint, input_text, prior_requests, raw_interrupt
+):
+    run_interrupted_cli(
+        ["scan", "https://example.com", "--mode", "active"],
+        depth_cli[0],
+        prompt_hint,
+        input_text,
+        raw_interrupt=raw_interrupt,
+    )
+    assert len(depth_cli[0]) == prior_requests
 
 
 def test_cli_maximum_selection(depth_cli, phase_ten_scan, monkeypatch):
     safe = second_endpoint(phase_ten_scan(SDL)[0])
     monkeypatch.setattr(cli, "run_safe_execution_scan", lambda *args, **kwargs: safe)
     result = CliRunner().invoke(
-        cli.app, ["scan", "https://example.com", "--mode", "active"], input="\n1,2\n\n\n"
+        cli.app, ["scan", "https://example.com", "--mode", "active"], input="\n\n1,2\n\n"
     )
     assert result.exit_code == 0 and "Select at most 1 Query-Depth" in result.output
     assert not depth_cli[0] and not depth_cli[1][0].selected_indices
@@ -200,21 +227,116 @@ def test_noninteractive_never_confirms(depth_cli, monkeypatch):
 
 def test_all_three_confirmations_and_budgets_are_independent(depth_cli):
     result = CliRunner().invoke(
-        cli.app, ["scan", "https://example.com", "--mode", "active"], input="1,2\ny\n1\ny\n1\ny\n"
+        cli.app,
+        ["scan", "https://example.com", "--mode", "active"],
+        input="1\ny\n1,2\ny\n1\ny\n",
     )
     assert result.exit_code == 0, result.exception
     requests = depth_cli[0]
     assert len(requests) == 4
-    assert "gqlsleuthAlias" in requests[0]["query"]
-    assert isinstance(requests[1], list) and len(requests[1]) == 2
-    assert is_depth_probe(requests[2])
-    assert requests[3]["query"].startswith("mutation")
+    assert requests[0]["query"].startswith("mutation")
+    assert "gqlsleuthAlias" in requests[1]["query"]
+    assert isinstance(requests[2], list) and len(requests[2]) == 2
+    assert is_depth_probe(requests[3])
     for prompt in (
         "selected active Query-Shape checks?",
         "selected active Query-Depth check?",
         "selected Mutations?",
     ):
         assert result.output.count(prompt) == 1
+
+
+def test_default_active_exact_previews_precede_selection_consent_and_requests(
+    depth_cli, consent_trace
+):
+    secret = "UX006_AUTH_HEADER_SECRET"
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "scan",
+            "https://example.com",
+            "--mode",
+            "active",
+            "-H",
+            "Authorization: " + secret,
+            "-H",
+            "Cookie: session=UX006_COOKIE_SECRET",
+            "-H",
+            "X-API-Key: UX006_API_KEY_SECRET",
+        ],
+        input="1\ny\n2,1\ny\n1\ny\n",
+    )
+    assert result.exit_code == 0, (result.exception, result.output)
+    assert len(depth_cli[0]) == 4
+    for hint, select_hint, heading, count in (
+        ("Query-Shape checks?", "Select active Query-Shape", "SELECTED QUERY-SHAPE CHECKS", 2),
+        ("Query-Depth check?", "Select active Query-Depth", "SELECTED QUERY-DEPTH CHECK", 1),
+        ("selected Mutations?", "Select Mutations", "SELECTED MUTATIONS:", 1),
+    ):
+        confirmation = consent_trace.confirmation(hint)
+        selection = consent_trace.selection_before(select_hint, confirmation)
+        selected = confirmation.output.split(heading, 1)[1]
+        requests = consent_trace.sent_after(confirmation)
+        assert len(requests) == count
+        for request in requests:
+            payloads = (
+                request.json_body if isinstance(request.json_body, list) else [request.json_body]
+            )
+            for payload in payloads:
+                assert_request_preview(selection.output, payload)
+                assert_request_preview(selected, payload)
+        assert "Variables:" in selected
+    shape = consent_trace.confirmation("Query-Shape checks?").output.split(
+        "SELECTED QUERY-SHAPE CHECKS", 1
+    )[1]
+    assert "Aliases requested: 3" in shape
+    assert "Batch entries: 2 identical Query/variables request objects." in shape
+    assert shape.index("Alias Multiplicity") < shape.index("HTTP Batching")
+    assert depth_cli[0][2][0] == depth_cli[0][2][1]
+    mutation = consent_trace.confirmation("selected Mutations?").output
+    assert "WARNING: These operations may modify application state." in mutation
+    confirmation_text = [item.text for item in consent_trace.confirmations]
+    assert (
+        confirmation_text.index("Execute these 1 selected Mutations?")
+        < confirmation_text.index("Execute these 2 selected active Query-Shape checks?")
+        < confirmation_text.index("Execute this selected active Query-Depth check?")
+    )
+    consent_trace.assert_private(secret, "UX006_COOKIE_SECRET", "UX006_API_KEY_SECRET")
+    final = consent_trace.output.split("GQLSLEUTH ASSESSMENT", 1)[1]
+    assert "Variables:" not in final and "query (" not in final and "mutation (" not in final
+
+
+@pytest.mark.parametrize("mutation_input", ["\n", "1\nn\n"])
+def test_skipped_or_declined_mutation_continues_to_query_stages(depth_cli, mutation_input):
+    result = CliRunner().invoke(
+        cli.app,
+        ["scan", "https://example.com", "--mode", "active"],
+        input=mutation_input + "1\ny\n1\ny\n",
+    )
+    assert result.exit_code == 0, result.exception
+    assert len(depth_cli[0]) == 2
+    assert "gqlsleuthAlias" in depth_cli[0][0]["query"]
+    assert is_depth_probe(depth_cli[0][1])
+    assert not any(
+        isinstance(payload, dict) and payload["query"].startswith("mutation")
+        for payload in depth_cli[0]
+    )
+
+
+def test_no_mutations_still_runs_query_shape_and_depth(depth_cli, phase_ten_scan, monkeypatch):
+    query_only_sdl = SDL.replace("type Mutation { createAlbum(name: String!): Album }", "")
+    safe = phase_ten_scan(query_only_sdl)[0]
+    monkeypatch.setattr(cli, "run_safe_execution_scan", lambda *args, **kwargs: safe)
+    result = CliRunner().invoke(
+        cli.app,
+        ["scan", "https://example.com", "--mode", "active"],
+        input="1\ny\n1\ny\n",
+    )
+    assert result.exit_code == 0, result.exception
+    assert "No Mutation candidates." in result.output
+    assert len(depth_cli[0]) == 2
+    assert "gqlsleuthAlias" in depth_cli[0][0]["query"]
+    assert is_depth_probe(depth_cli[0][1])
 
 
 @pytest.mark.parametrize("selected,confirmed", [((), False), ((1,), False), ((1,), True)])
@@ -274,6 +396,8 @@ def test_reports_exact_evidence_and_ai_exclusion(phase_ten_scan, selected, confi
 
 @pytest.mark.parametrize("cross_origin", [False, True])
 def test_depth_retains_redirect_header_protection(phase_ten_scan, cross_origin):
+    from gqlsleuth.infrastructure.redirect_consent import RedirectConsent
+
     headers = []
 
     def handler(request):
@@ -284,7 +408,10 @@ def test_depth_retains_redirect_header_protection(phase_ten_scan, cross_origin):
             )
         return httpx.Response(200, json={"data": {"album": None}})
 
-    settings = HttpClientSettings(custom_headers=(("Authorization", "PHASE18_FAKE_SECRET"),))
+    settings = HttpClientSettings(
+        custom_headers=(("Authorization", "PHASE18_FAKE_SECRET"),),
+        redirect_consent=RedirectConsent(lambda _: True),
+    )
     with HttpClient(settings, transport=httpx.MockTransport(handler)) as client:
         result = execute_query_depth(
             prepare_query_depth(phase_ten_scan(SDL)[0]),
@@ -293,7 +420,7 @@ def test_depth_retains_redirect_header_protection(phase_ten_scan, cross_origin):
             client=client,
         )
     assert "authorization" in headers[0]
-    assert ("authorization" in headers[1]) is not cross_origin
+    assert headers[1]["authorization"] == "PHASE18_FAKE_SECRET"
     assert len(result.evidence) == 1
 
 
@@ -308,7 +435,7 @@ def test_narrow_console_and_neutral_outcome(phase_ten_scan):
     output = StringIO()
     console = Console(file=output, width=45, theme=CONSOLE_THEME, color_system=None)
     render_depth_previews(
-        console, ((1, preview.candidates[0]),), title="Active Query-Depth candidates"
+        console, ((1, preview.candidates[0]),), title="ACTIVE QUERY-DEPTH CANDIDATES"
     )
     render_query_depth(console, result, verbose=True)
     text = output.getvalue()

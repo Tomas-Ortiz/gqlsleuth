@@ -1,6 +1,8 @@
 """Compact and detailed Rich views of existing results; never initiate scanner work."""
 
 from collections import Counter
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from json import dumps
 from pathlib import Path
 
@@ -8,6 +10,7 @@ from rich import box
 from rich.console import Console, Group
 from rich.padding import Padding
 from rich.panel import Panel
+from rich.status import Status
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
@@ -22,11 +25,20 @@ from gqlsleuth.application.schema_parsing import EndpointSchemaResult
 from gqlsleuth.domain.active import MutationDecision, MutationPreview
 from gqlsleuth.domain.differential import DIFFERENTIAL_NOTICE
 from gqlsleuth.domain.execution import QueryExecutionStatus
+from gqlsleuth.domain.models import ConfidenceLevel, ScanMode
 from gqlsleuth.domain.query_generation import QueryGenerationResult
-from gqlsleuth.domain.security_review import SECURITY_REVIEW_NOTICE, GraphQLSecurityReviewResult
+from gqlsleuth.domain.security_review import (
+    SECURITY_REVIEW_NOTICE,
+    GraphQLSecurityReviewResult,
+    SecurityCandidateType,
+)
 from gqlsleuth.infrastructure.http import HttpResponse
+from gqlsleuth.infrastructure.redirect_consent import RedirectNotice
 from gqlsleuth.presentation.capabilities import capability_wording
 from gqlsleuth.presentation.differential import present_differential
+from gqlsleuth.presentation.discovery_scope import discovery_scope_notes
+from gqlsleuth.presentation.endpoints import endpoint_groups
+from gqlsleuth.presentation.limits import MAX_HUMAN_INVENTORY_ITEMS, showing_notice
 from gqlsleuth.presentation.object_lookup import (
     FOLLOW_UP_NOTICE,
     ObjectLookupFollowUpHint,
@@ -34,12 +46,21 @@ from gqlsleuth.presentation.object_lookup import (
     object_lookup_follow_ups,
 )
 from gqlsleuth.presentation.priorities import priority_label, style_priority_terms
-from gqlsleuth.presentation.responses import present_response, present_response_body
+from gqlsleuth.presentation.responses import (
+    NULL_DATA_NOTICE,
+    SUCCESS_NOTICE,
+    present_response,
+    present_response_body,
+    success_with_null_data,
+)
 from gqlsleuth.presentation.security_review import (
     candidate_facts,
     candidate_label,
     candidate_summary,
+    review_wording,
 )
+from gqlsleuth.presentation.statuses import status_text
+from gqlsleuth.presentation.terminology import category_label, execution_reason, rule_explanation
 
 CONSOLE_THEME = Theme(
     {
@@ -50,6 +71,7 @@ CONSOLE_THEME = Theme(
         "gql.warning": "yellow",
         "gql.error": "bold red",
         "gql.metadata": "cyan",
+        "gql.operation": "bold cyan",
         "gql.secondary": "dim",
     }
 )
@@ -79,7 +101,9 @@ def render_root_help(console: Console, commands: tuple[tuple[str, str], ...]) ->
         console,
         Panel(Group(*blocks), title="Commands", title_align="left", border_style="dim"),
     )
-    _section(console, "Quick Start")
+    # Root help follows Typer's title-case help layout, separate from scan headings.
+    console.print()
+    console.print("Quick Start", style="gql.section")
     for command in (
         "gqlsleuth scan https://example.com",
         "gqlsleuth scan https://example.com --mode active",
@@ -124,13 +148,7 @@ def _render_help_rows(console: Console, content: Text | Table | Panel) -> None:
 
 
 def _status(value: str) -> Text:
-    if value in {"success", "enabled", "parsed", "confirmed", "probable"}:
-        style = "gql.positive"
-    elif value in {"http_error", "network_failure", "failed", "invalid_response", "endpoint_error"}:
-        style = "gql.error"
-    else:
-        style = "gql.warning"
-    return Text(value.upper(), style=style)
+    return status_text(value.upper())
 
 
 def _table(*columns: str) -> Table:
@@ -142,7 +160,26 @@ def _table(*columns: str) -> Table:
 
 def _section(console: Console, title: str) -> None:
     console.print()
-    console.print(title, style="gql.section")
+    console.print(_heading_text(title), style="gql.section", markup=False)
+
+
+def _heading_text(title: str) -> str:
+    """Uppercase structure only; tester-defined context labels retain their exact casing."""
+    prefix, separator, context = title.partition("Context: ")
+    return prefix.upper() + separator.upper() + context if separator else title.upper()
+
+
+def _major_section(console: Console, title: str) -> None:
+    """Width-aware navigation for completed output, not individual operations or consent."""
+    console.print()
+    console.rule(style="gql.secondary")
+    console.print(_heading_text(title), style="gql.section", markup=False)
+
+
+def _endpoint_heading(console: Console, endpoint: str) -> None:
+    console.print()
+    console.print(Text.assemble(("Endpoint: ", "gql.heading"), (endpoint, "gql.metadata")))
+    console.print()
 
 
 def _render_table(console: Console, table: Table) -> None:
@@ -154,10 +191,206 @@ def render_error(console: Console, message: str, *, label: str = "Error") -> Non
     console.print(Text.assemble((f"{label}: ", "gql.error"), capability_wording(message)))
 
 
+def render_scan_header(console: Console, version: str) -> None:
+    """Identify the installed tool before any scan warnings, work, or interaction."""
+    console.print(
+        Panel(
+            Text.assemble(
+                ("GQLSleuth", "gql.section"),
+                f" {version}\n",
+                ("Author: Tomás Ortiz", "gql.secondary"),
+            ),
+            border_style="gql.metadata",
+            expand=False,
+            padding=(0, 1),
+            safe_box=True,
+        )
+    )
+
+
+class ScanActivity:
+    """Callable progress update with a scoped pause for main-thread redirect consent."""
+
+    def __init__(self, update: Callable[[str], None], status: Status | None = None) -> None:
+        self._update = update
+        self._status = status
+        self.active = True
+
+    def __call__(self, message: str) -> None:
+        self._update(message)
+
+    @contextmanager
+    def paused(self) -> Iterator[None]:
+        status = self._status if self.active else None
+        if status is not None:
+            status.stop()
+        try:
+            yield
+        finally:
+            if status is not None:
+                status.start()
+
+
+@contextmanager
+def activity_status(console: Console, message: str) -> Iterator[ScanActivity]:
+    """Animate only on terminals, and always stop before subsequent output or prompts."""
+    if not console.is_terminal:
+        console.print(message, markup=False)
+        activity = ScanActivity(lambda updated: console.print(updated, markup=False))
+        try:
+            yield activity
+        finally:
+            activity.active = False
+        return
+    # ASCII frames also work on legacy Windows terminals. Rich removes the transient
+    # status on exit, including when the workflow raises a controlled error.
+    with console.status(Text(message), spinner="line", spinner_style="gql.metadata") as status:
+        activity = ScanActivity(lambda updated: status.update(Text(updated)), status)
+        try:
+            yield activity
+        finally:
+            activity.active = False
+
+
+def render_redirect_notice(console: Console, notice: RedirectNotice) -> None:
+    """Explain destination AND credential consent using origins/booleans only."""
+    _section(console, "Cross-origin redirect")
+    console.print(Text(f"Original origin: {notice.source}", style="gql.metadata"))
+    console.print(Text(f"Redirected origin: {notice.destination}", style="gql.metadata"))
+    changed = [
+        label
+        for label, left, right in (
+            ("scheme", notice.source.scheme, notice.destination.scheme),
+            ("hostname", notice.source.host, notice.destination.host),
+            ("port", notice.source.port, notice.destination.port),
+        )
+        if left != right
+    ]
+    console.print(Text("The redirect changes the " + ", ".join(changed) + "."))
+    console.print(
+        "Approval also authorizes forwarding this request context's configured credentials "
+        "and custom headers, including tokens, explicit Cookies and eligible managed cookies. "
+        "GraphQL bodies and variables may also be forwarded. Ensure the destination is "
+        "authorized for testing.",
+        markup=False,
+    )
+    console.print(
+        "Request headers/cookies are present."
+        if notice.has_configured_headers or notice.has_cookies
+        else "No configured headers or eligible cookies are present on this request.",
+        style="gql.secondary",
+    )
+    if notice.source.scheme == "https" and notice.destination.scheme == "http":
+        console.print(
+            "WARNING: This redirect changes HTTPS to unencrypted HTTP. Approval may transmit "
+            "credentials and GraphQL request data without TLS protection.",
+            style="gql.warning",
+        )
+
+
 def render_active_gate(console: Console) -> None:
     console.print(
         "ACTIVE mode: use only against systems you are authorized to test.", style="gql.warning"
     )
+
+
+def render_pre_active_context(
+    console: Console,
+    result: SafeExecutionScanResult,
+    *,
+    requested_groups: tuple[str, ...] = (),
+    include_standard_stages: bool = True,
+) -> None:
+    """Show retained SAFE facts before ACTIVE interaction, without preparing probes."""
+    generation = result.query_generation
+    schema_scan = generation.operation_analysis.schema_scan
+    introspection = schema_scan.introspection
+    discovery = introspection.detection.discovery
+    if discovery.mode is not ScanMode.ACTIVE:
+        return
+    _section(console, "Pre-ACTIVE Context")
+    console.print("SAFE workflow complete; ACTIVE validation has not run.", style="gql.secondary")
+    console.print(Text("Target: " + discovery.target.original_url, style="gql.metadata"))
+    console.print("Mode: ACTIVE")
+    for note in discovery_scope_notes(discovery.target, discovery.evidence):
+        console.print(Text(note), style="gql.secondary")
+    endpoints = tuple(
+        dict.fromkeys(
+            item.candidate_url
+            for item in introspection.detection.detections
+            if item.confidence in {ConfidenceLevel.CONFIRMED, ConfidenceLevel.PROBABLE}
+        )
+    )
+    summaries = []
+    for endpoint in endpoints:
+        console.print(Text("GraphQL endpoint: " + endpoint, style="gql.metadata"))
+        probe = next(
+            (item for item in introspection.introspections if item.endpoint == endpoint), None
+        )
+        schema = next(
+            (item for item in schema_scan.schemas if item.endpoint == endpoint and item.success),
+            None,
+        )
+        summary = schema.summary if schema else None
+        if summary is not None:
+            summaries.append(summary)
+        rows = Table.grid(padding=(0, 2))
+        rows.add_row(
+            "Introspection",
+            _status(probe.minimal_result.status.value) if probe else Text("Not attempted"),
+        )
+        rows.add_row(
+            "Schema retrieval",
+            _status(probe.schema_retrieval_status.value) if probe else Text("Not attempted"),
+        )
+        for label, count in (
+            ("Queries", summary.query_field_count if summary else None),
+            ("Mutations", summary.mutation_field_count if summary else None),
+            ("Subscriptions", summary.subscription_field_count if summary else None),
+        ):
+            rows.add_row(label, str(count) if count is not None else "Not available")
+        console.print(rows)
+        if probe and probe.progressive:
+            from gqlsleuth.presentation.recovery import present_recovery
+
+            recovery = present_recovery(probe.progressive)
+            recovery_rows = Table.grid(padding=(0, 2))
+            for label, value in recovery.rows:
+                recovery_rows.add_row(Text(label), Text(value))
+            console.print(recovery_rows)
+            for paragraph in recovery.context:
+                console.print(Text(paragraph), style="gql.secondary")
+        elif probe and probe.schema_retrieval_summary:
+            console.print(probe.schema_retrieval_summary, style="gql.secondary", markup=False)
+        if probe and probe.schema_retrieval_status.value == "partial":
+            console.print(
+                "Partial schema: counts describe retrieved content; coverage may be incomplete.",
+                style="gql.secondary",
+            )
+    if not endpoints:
+        console.print("No confirmed or probable GraphQL endpoints.", style="gql.secondary")
+    if len(summaries) < len(endpoints):
+        console.print("Operation counts require a parsed schema.", style="gql.secondary")
+    groups = []
+    if include_standard_stages:
+        if any(summary.mutation_field_count for summary in summaries):
+            groups.append("Mutations")
+        if any(item.attempted for item in result.executions):
+            groups.append("Query-Shape")
+        if generation.security_review and any(
+            item.candidate_type is SecurityCandidateType.RECURSIVE_GRAPH_REVIEW
+            for item in generation.security_review.candidates
+        ):
+            groups.append("Query-Depth")
+    if groups:
+        console.print("Surface-supported ACTIVE groups: " + ", ".join(groups), markup=False)
+    if requested_groups:
+        console.print("Requested ACTIVE groups: " + ", ".join(requested_groups), markup=False)
+    if groups or requested_groups:
+        console.print(
+            "Eligibility and exact requests follow in previews; confirmation is still required.",
+            style="gql.secondary",
+        )
 
 
 def render_state_warning(console: Console) -> None:
@@ -183,6 +416,8 @@ def render_scan(
     overview.add_row("Target", Text(discovery.target.original_url, style="gql.metadata"))
     overview.add_row("Mode", Text(discovery.mode.value.upper(), style="gql.heading"))
     console.print(Panel(overview, title="GQLSleuth", border_style="gql.metadata"))
+    for note in discovery_scope_notes(discovery.target, discovery.evidence):
+        console.print(Text(note), style="gql.secondary")
     introspections = {item.endpoint: item for item in introspection.introspections}
     schemas = {item.endpoint: item for item in schema_scan.schemas}
     analyses = {item.endpoint: item for item in analysis.endpoints}
@@ -207,9 +442,14 @@ def render_scan(
             )
         tested = introspections.get(detected.candidate_url)
         if tested:
-            console.print(Text.assemble("Introspection: ", _status(tested.status.value)))
+            console.print(
+                Text.assemble("Introspection: ", _status(tested.minimal_result.status.value))
+            )
+            console.print(
+                Text.assemble("Schema retrieval: ", _status(tested.schema_retrieval_status.value))
+            )
             if verbose or tested.status.value != "enabled":
-                console.print(tested.reason, markup=False)
+                console.print(tested.schema_retrieval_reason or tested.reason, markup=False)
         else:
             console.print("Introspection: not attempted", style="gql.secondary")
         schema = schemas.get(detected.candidate_url)
@@ -294,7 +534,7 @@ def _render_schema(console: Console, result: EndpointSchemaResult, *, verbose: b
 def _render_analysis(
     console: Console, result: EndpointOperationAnalysisResult, *, verbose: bool
 ) -> None:
-    _section(console, "Security Review")
+    _section(console, "Operation Review Candidates")
     if not result.success:
         render_error(
             console, result.error_message or "Unknown analysis error.", label="Analysis FAILED"
@@ -302,7 +542,8 @@ def _render_analysis(
         return
     candidates = result.review_candidates
     console.print(
-        f"{len(result.operations)} root operation(s); {len(candidates)} review candidate(s)."
+        f"{len(result.operations)} root operation(s); "
+        f"{len(candidates)} operation review candidate(s)."
     )
     if not candidates:
         console.print(
@@ -321,7 +562,7 @@ def _render_analysis(
     _render_table(console, table)
     if len(visible) < len(candidates):
         console.print(
-            f"... {len(candidates) - len(visible)} additional review candidate(s); "
+            f"... {len(candidates) - len(visible)} additional operation review candidate(s); "
             "use --verbose or a report for details.",
             style="gql.secondary",
         )
@@ -335,15 +576,14 @@ def _render_analysis(
                 )
             )
             console.print(
-                "Categories: " + ", ".join(c.value for c in item.categories), markup=False
+                "Categories: " + ", ".join(category_label(c.value) for c in item.categories),
+                markup=False,
             )
             for match in item.matched_rules:
                 console.print(
-                    f"  {match.rule_id}: {', '.join(match.matched_keywords)} "
-                    f"at {', '.join(match.locations)}",
+                    rule_explanation(match),
                     markup=False,
                 )
-                console.print("    Why: " + match.reason, markup=False)
 
 
 def _render_queries(
@@ -377,6 +617,21 @@ def _render_executions(
     console: Console, results: tuple[QueryExecutionResult, ...], *, verbose: bool
 ) -> None:
     _section(console, "Query Execution")
+    console.print(SUCCESS_NOTICE, style="gql.secondary")
+    null_count = sum(
+        bool(
+            item.attempted
+            and item.response
+            and success_with_null_data(item.status, item.response.body)
+        )
+        for item in results
+    )
+    if null_count:
+        console.print(
+            f"{null_count} SUCCESS response(s) contained top-level GraphQL data: null; "
+            "meaningful application data was not established.",
+            style="gql.secondary",
+        )
     counts = Counter(item.status for item in results)
     console.print(
         f"Attempted {sum(item.attempted for item in results)}; "
@@ -416,7 +671,9 @@ def _render_executions(
                     error_message=item.error_message,
                 )
             else:
-                console.print(f"{item.operation_name}: {item.reason}", markup=False)
+                console.print(
+                    f"{item.operation_name}: {execution_reason(item.reason)}", markup=False
+                )
     elif len(noteworthy) > len(visible):
         console.print(
             f"... {len(noteworthy) - len(visible)} additional outcomes; use --verbose or a report.",
@@ -464,7 +721,8 @@ def render_mutation(console: Console, index: int, candidate: MutationPreview) ->
     if not candidate.selectable:
         console.print(Text.assemble("Priority: ", priority))
     console.print(
-        "Categories: " + ", ".join(item.value for item in artifact.operation.categories),
+        "Categories: "
+        + ", ".join(category_label(item.value) for item in artifact.operation.categories),
         markup=False,
     )
     if not candidate.selectable:
@@ -481,6 +739,7 @@ def render_active_execution(console: Console, result: ActiveExecutionScanResult)
     attempted = tuple(item for item in result.executions if item.attempted)
     statuses = Counter(item.status for item in attempted)
     _section(console, "Mutation Execution")
+    console.print(SUCCESS_NOTICE, style="gql.secondary")
     summary = Text(f"{len(attempted)} executed")
     for status in QueryExecutionStatus:
         if statuses[status]:
@@ -538,8 +797,11 @@ def _render_execution_response(
     console.print()
     console.print(Text.assemble((operation + " - ", "gql.heading"), _status(status)))
     view = present_response(response, status, duration_seconds=duration_seconds)
-    console.print("Response", style="gql.response")
+    console.print("RESPONSE", style="gql.heading")
     console.print(Text("; ".join(f"{key}: {value}" for key, value in view.details)))
+    if response and success_with_null_data(status, response.body):
+        console.print("Response data: Null", style="gql.secondary")
+        console.print(NULL_DATA_NOTICE, style="gql.secondary")
     if view.body is None:
         console.print("No HTTP response was received; no server response body is available.")
         if error_message:
@@ -560,22 +822,30 @@ def _render_execution_response(
             )
 
 
-def render_ai(console: Console, result: AIInterpretationResult, *, verbose: bool = False) -> None:
+def render_ai(
+    console: Console,
+    result: AIInterpretationResult,
+    *,
+    verbose: bool = False,
+    include_operations: bool = True,
+) -> None:
     if not verbose:
-        _render_ai_summary(console, result)
+        _render_ai_summary(console, result, operations_in_review=not include_operations)
         return
-    _section(console, "AI-Assisted Interpretation")
+    _major_section(console, "AI-Assisted Interpretation")
     console.print(AI_NOTICE, markup=False, style="gql.secondary")
     console.print(f"Model: {result.model}", markup=False)
     if result.status is not AIAnalysisStatus.SUCCESS:
         console.print(
             f"AI assistance {result.status.value}: {result.error_message}",
             markup=False,
-            style="gql.warning",
+            style="gql.secondary" if result.status is AIAnalysisStatus.NOT_RUN else "gql.warning",
         )
         console.print("Deterministic scan completed normally.")
+        _render_ai_usage(console, result)
         return
     console.print(Text.assemble("AI status: ", _status(result.status.value)))
+    _render_ai_quality(console, result, verbose=True)
     interpretation = result.interpretation
     if interpretation is None:
         return
@@ -585,7 +855,7 @@ def render_ai(console: Console, result: AIInterpretationResult, *, verbose: bool
     facts.columns[0].ratio = 1
     facts.columns[1].ratio = 3
     # Keep the canonical, validated summary clauses intact; do not ask AI to count or recount.
-    for clause in interpretation.scan_summary.text.split(". "):
+    for clause in (result.execution_summary or "Not recorded.").split(". "):
         scope, separator, values = clause.partition(": ")
         facts.add_row(
             Text(scope if separator else "Summary"), Text(values if separator else clause)
@@ -605,29 +875,120 @@ def render_ai(console: Console, result: AIInterpretationResult, *, verbose: bool
     _render_table(console, facts)
     from gqlsleuth.ai.sections import interpretation_sections
 
-    collections = interpretation_sections(interpretation)
-    for title, entries in collections:
-        _section(console, title)
-        if not entries:
-            console.print("  None supplied.", style="gql.secondary")
-            continue
-        table = _table("Reference", "Interpretation")
-        for references, prose in entries if verbose else entries[:5]:
+    console.print(
+        "Operation interpretation scope: "
+        f"{len(interpretation.operation_interpretations)} supplied; "
+        f"{metadata.operations_omitted} omitted from bounded context.",
+        markup=False,
+    )
+    controls = tuple(
+        f
+        for f in result.references.security_facts
+        if f.control_observed or f.evaluation == "satisfied"
+    )
+    if controls:
+        _section(console, "Scoped Controls (deterministic facts)")
+        table = _table("Reference", "Capability", "Observation")
+        for fact in controls:
             table.add_row(
-                Text("\n".join(references) or "-", style="gql.metadata"),
-                style_priority_terms(prose),
+                fact.security_fact_ref,
+                fact.capability.value,
+                str(fact.control_kind or fact.evaluation or fact.outcome or "control_observed"),
             )
         _render_table(console, table)
-        if not verbose and len(entries) > 5:
+    collections = interpretation_sections(result)
+    for title, entries in collections:
+        if not entries or (title == "Operation Analysis" and not include_operations):
+            continue
+        _section(console, title)
+        for index, entry in enumerate(entries):
+            if index:
+                console.print()
+            if entry.title:
+                console.print(Text(entry.title, style="gql.operation"))
+            block_metadata = dict(entry.details)
+            if "Review interest" in block_metadata:
+                console.print(
+                    Text.assemble(
+                        style_priority_terms(
+                            "Review interest: " + block_metadata.get("Review interest", "Unknown")
+                        ),
+                        " | Execution: ",
+                        _status(block_metadata.get("Execution", "NOT_RECORDED")),
+                    )
+                )
+                if "Categories" in block_metadata:
+                    console.print(
+                        Text("Categories: " + block_metadata["Categories"]), style="gql.secondary"
+                    )
+            else:
+                for label, value in entry.details:
+                    console.print(Text(f"{label}: {value}"), style="gql.secondary")
+            for paragraph in entry.paragraphs:
+                console.print(Text(paragraph))
+            if entry.references:
+                console.print(
+                    Text("References: " + ", ".join(entry.references), style="gql.metadata"),
+                    style="gql.secondary",
+                )
+    _render_ai_usage(console, result)
+
+
+def _render_ai_usage(console: Console, result: AIInterpretationResult) -> None:
+    from gqlsleuth.ai.sections import usage_rows
+
+    _section(console, "AI Generation Metadata")
+    table = _table("Metric", "Value")
+    for label, value in usage_rows(result):
+        table.add_row(label, value)
+    _render_table(console, table)
+
+
+def _render_ai_quality(console: Console, result: AIInterpretationResult, *, verbose: bool) -> None:
+    from gqlsleuth.ai.sections import quality_summary_lines, quality_warning_description
+
+    for line in quality_summary_lines(result, compact=not verbose):
+        console.print(line, markup=False, style="gql.secondary")
+    if verbose:
+        for code in result.quality_warnings:
+            console.print(quality_warning_description(code), markup=False, style="gql.secondary")
+        from gqlsleuth.ai.sections import withholding_diagnostic_rows
+
+        rows = withholding_diagnostic_rows(result)
+        if rows:
+            _section(console, "AI Withholding Diagnostics")
             console.print(
-                "  Additional entries available with --verbose or in reports.",
+                "Heuristic validation categories, not proof of a specific model error. "
+                "Entry indices are zero-based.",
                 style="gql.secondary",
             )
+            table = _table("Section / index", "Reference", "Field", "Rule codes")
+            for row in rows[:MAX_HUMAN_INVENTORY_ITEMS]:
+                if console.width < 80:
+                    console.print(Text(f"{row[0]} / {row[2]}", style="gql.metadata"))
+                    console.print(Text("Reference: " + row[1]))
+                    console.print(Text("Rule codes: " + row[3]))
+                else:
+                    table.add_row(*(Text(value, overflow="fold") for value in row))
+            if console.width >= 80:
+                _render_table(console, table)
+            if len(rows) > MAX_HUMAN_INVENTORY_ITEMS:
+                console.print(
+                    f"Showing {MAX_HUMAN_INVENTORY_ITEMS} of {len(rows)} field decisions. "
+                    "Remaining diagnostics omitted from console output."
+                )
 
 
-def _render_ai_summary(console: Console, result: AIInterpretationResult) -> None:
+def _render_ai_summary(
+    console: Console, result: AIInterpretationResult, *, operations_in_review: bool = False
+) -> None:
+    from gqlsleuth.ai.sections import operation_label, prose_label
     from gqlsleuth.presentation.assessment import DEFAULT_MAX_AI_INSIGHTS
 
+    _major_section(console, "AI-Assisted Interpretation")
+    console.print(
+        Text.assemble(f"Model: {result.model} | AI status: ", _status(result.status.value))
+    )
     if result.status is not AIAnalysisStatus.SUCCESS or result.interpretation is None:
         console.print(
             Text(
@@ -638,23 +999,39 @@ def _render_ai_summary(console: Console, result: AIInterpretationResult) -> None
         )
         return
     interpretation = result.interpretation
-    _section(console, "AI-Assisted Interpretation")
     console.print(
-        "Model-generated interpretation - manual validation required.", style="gql.secondary"
+        "AI-generated interpretation is advisory and requires manual validation; "
+        "it is not a Finding or vulnerability confirmation.",
+        style="gql.secondary",
     )
-    _section(console, "Security Summary")
-    console.print(Text(interpretation.security_summary.text))
-    insights = interpretation.cross_capability_insights
+    _render_ai_quality(console, result, verbose=False)
+    metadata = result.context_metadata
+    if metadata.context_truncated:
+        console.print(
+            f"AI context truncated: {metadata.operations_omitted} operations and "
+            f"{metadata.security_facts_omitted} security facts omitted.",
+            style="gql.warning",
+        )
+    _section(console, "Interpretive Summary")
+    console.print(Text(prose_label(interpretation.summary_interpretation.text)))
+    insights = interpretation.review_insights
     if insights:
-        _section(console, "Key Cross-Capability Insights")
-        for insight in insights[:DEFAULT_MAX_AI_INSIGHTS]:
-            console.print(Text(", ".join(insight.security_facts) + ": " + insight.text))
+        _section(console, "Cross-Operation Review Themes")
+        for index, insight in enumerate(insights[:DEFAULT_MAX_AI_INSIGHTS]):
+            if index:
+                console.print()
+            labels = tuple(operation_label(result, ref) for ref in insight.operations)
+            console.print(Text("; ".join((*labels, *insight.security_facts))), style="gql.metadata")
+            console.print(Text(prose_label(insight.interpretation)))
+            console.print(Text("Manual follow-up: " + prose_label(insight.manual_follow_up)))
+    if interpretation.limitations:
+        _section(console, "Limitations")
+        for limitation in interpretation.limitations[:DEFAULT_MAX_AI_INSIGHTS]:
+            console.print(Text(prose_label(limitation.text)))
     hidden = (
         max(0, len(insights) - DEFAULT_MAX_AI_INSIGHTS)
-        + len(interpretation.security_fact_reviews)
-        + len(interpretation.control_observations)
-        + len(interpretation.operation_review)
-        + len(interpretation.limitations)
+        + (0 if operations_in_review else len(interpretation.operation_interpretations))
+        + max(0, len(interpretation.limitations) - DEFAULT_MAX_AI_INSIGHTS)
     )
     if hidden:
         console.print(
@@ -695,30 +1072,36 @@ def render_differential(
             "Completed" if context.scan else f"Failed: {context.error_code}",
         )
     _render_table(console, summary)
-    table = _table(*candidates.headers)
-    rows = candidates.rows if verbose else candidates.rows[:10]
+    rows = candidates.rows[: MAX_HUMAN_INVENTORY_ITEMS if verbose else 10]
     shown = len(rows)
-    for row in rows:
-        table.add_row(
-            *(
-                Text(value, style="gql.metadata" if index in (0, 3) else "")
-                for index, value in enumerate(row)
+    multiple = len(candidates.endpoints) > 1
+    for endpoint, entries in endpoint_groups(rows, lambda row: row[-1] if multiple else None):
+        if endpoint:
+            console.print(Text("Endpoint: " + endpoint, style="gql.metadata"))
+        table = _table(*(candidates.headers[:-1] if multiple else candidates.headers))
+        for row in entries:
+            table.add_row(
+                *(
+                    Text(value, style="gql.metadata" if index == 0 else "")
+                    for index, value in enumerate(row[:-1] if multiple else row)
+                )
             )
-        )
-    if shown:
         _render_table(console, table)
-    if not verbose and sum(len(pair.candidates) for pair in result.pairs) > shown:
-        console.print("Additional candidates available with --verbose or in reports.")
+    if len(candidates.rows) > shown:
+        console.print(showing_notice(shown, len(candidates.rows), "differential candidates"))
     limitations = [(pair, item) for pair in result.pairs for item in pair.limitations]
     if limitations:
         console.print(
             f"Comparison limitations: {len(limitations)}. "
             "Missing observations do not establish absence."
         )
-        for pair, item in limitations if verbose else limitations[:3]:
+        cap = MAX_HUMAN_INVENTORY_ITEMS if verbose else 3
+        for pair, item in limitations[:cap]:
             console.print(
                 Text(f"{pair.context_a} <-> {pair.context_b}: {item.stage}: {item.reason}")
             )
+        if len(limitations) > cap:
+            console.print(showing_notice(cap, len(limitations), "comparison limitations"))
     console.print("Zero differential Mutations executed. Comparison added zero HTTP requests.")
     for context in result.contexts:
         if context.scan:
@@ -772,45 +1155,55 @@ def render_security_review(
     if context:
         console.print(Text("Context: " + context, style="gql.metadata"))
     console.print(f"{len(candidates)} structural review candidate(s).")
-    console.print(SECURITY_REVIEW_NOTICE, markup=False, style="gql.secondary")
-    visible = candidates if verbose else candidates[:10]
-    table = _table("Type", "Subject", "Review")
-    for item in visible:
-        table.add_row(
-            candidate_label(item.candidate_type),
-            Text(item.subject),
-            Text(candidate_summary(item)),
-        )
-    if visible:
-        _render_table(console, table)
-    if len(candidates) > len(visible):
-        console.print("Additional structural candidates are available with --verbose or reports.")
-    if verbose:
-        for item in visible:
-            console.print()
-            console.print(Text(item.endpoint + " / " + item.subject, style="gql.metadata"))
-            console.print(capability_wording(item.deterministic_reason), markup=False)
-            if item.related_operation:
-                console.print(priority_label(item.related_operation.priority))
-                console.print(
-                    "Categories: "
-                    + ", ".join(category.value for category in item.related_operation.categories),
-                    markup=False,
-                )
-            for fact in candidate_facts(item):
-                console.print(fact, markup=False)
-            console.print(
-                "Manual review: " + capability_wording(item.review_guidance), markup=False
+    console.print(review_wording(SECURITY_REVIEW_NOTICE), markup=False, style="gql.secondary")
+    visible = candidates[: MAX_HUMAN_INVENTORY_ITEMS if verbose else 10]
+    visible_limits = limitations[: MAX_HUMAN_INVENTORY_ITEMS if verbose else 3]
+    endpoints = dict.fromkeys(
+        [item.endpoint for item in visible] + [item.endpoint for item in visible_limits]
+    )
+    for group_endpoint in endpoints:
+        entries = tuple(item for item in visible if item.endpoint == group_endpoint)
+        _endpoint_heading(console, group_endpoint)
+        table = _table("Type", "Subject", "Review")
+        for item in entries:
+            table.add_row(
+                candidate_label(item.candidate_type),
+                Text(item.subject),
+                Text(candidate_summary(item)),
             )
-            for hint in follow_ups:
-                if hint.endpoint == item.endpoint and item.subject == f"query {hint.operation}":
-                    console.print("Suggested follow-up:", style="gql.section")
-                    for label, command in follow_up_commands(hint):
-                        console.print(Text(f"  {label}:"))
-                        console.print(Text(f"    {command}", style="gql.metadata"))
-                    console.print(Text(FOLLOW_UP_NOTICE), style="gql.secondary")
-    for limitation in limitations[:3] if not verbose else limitations:
-        console.print(
-            Text(limitation.endpoint + ": " + capability_wording(limitation.reason)),
-            style="gql.secondary",
-        )
+        if entries:
+            _render_table(console, table)
+        if verbose:
+            for item in entries:
+                console.print()
+                console.print(Text(item.subject, style="gql.metadata"))
+                console.print(review_wording(item.deterministic_reason), markup=False)
+                if item.related_operation:
+                    console.print(priority_label(item.related_operation.priority))
+                    console.print(
+                        "Categories: "
+                        + ", ".join(
+                            category_label(category.value)
+                            for category in item.related_operation.categories
+                        ),
+                        markup=False,
+                    )
+                for fact in candidate_facts(item):
+                    console.print(fact, markup=False)
+                console.print(
+                    "Manual review: " + review_wording(item.review_guidance), markup=False
+                )
+                for hint in follow_ups:
+                    if hint.endpoint == item.endpoint and item.subject == f"query {hint.operation}":
+                        console.print("SUGGESTED FOLLOW-UP:", style="gql.section")
+                        for label, command in follow_up_commands(hint):
+                            console.print(Text(f"  {label}:"))
+                            console.print(Text(f"    {command}", style="gql.metadata"))
+                        console.print(Text(FOLLOW_UP_NOTICE), style="gql.secondary")
+        for limitation in visible_limits:
+            if limitation.endpoint == group_endpoint:
+                console.print(Text(capability_wording(limitation.reason)), style="gql.secondary")
+    if len(candidates) > len(visible):
+        console.print(showing_notice(len(visible), len(candidates), "structural candidates"))
+    if len(limitations) > len(visible_limits):
+        console.print(showing_notice(len(visible_limits), len(limitations), "limitations"))

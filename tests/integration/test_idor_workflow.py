@@ -9,6 +9,7 @@ import pytest
 from rich.console import Console
 from typer.testing import CliRunner
 
+from fixtures.consent_preview import assert_request_preview
 from fixtures.phase22_target import SDL
 from fixtures.phase25_target import response_for
 from gqlsleuth import cli
@@ -56,6 +57,33 @@ def controlled(monkeypatch):
 
     monkeypatch.setattr("httpx._client.HTTPTransport", factory)
     return requests
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_ctrl_c_stops_idor_confirmation(controlled, run_interrupted_cli, named):
+    options = ["scan", TARGET, *OPTIONS]
+    if named:
+        options += ["--auth-context", "tester=Authorization: Bearer " + SECRET]
+    run_interrupted_cli(options, controlled, "Execute IDOR / BOLA", "" if named else "\n\n")
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_default_idor_all_conditional_requests_before_consent(controlled, consent_trace, named):
+    options = ["scan", TARGET, *OPTIONS]
+    if named:
+        options += ["--auth-context", "tester=Authorization: Bearer " + SECRET]
+    result = CliRunner().invoke(cli.app, options, input="y\n" if named else "\n\ny\n")
+    assert result.exit_code == 0, result.exception
+    confirmation = consent_trace.confirmation("Execute IDOR / BOLA")
+    preview = confirmation.output.split("IDOR / BOLA DETECTION", 1)[1]
+    requests = consent_trace.sent_after(confirmation)
+    assert len(requests) == 3
+    for request in requests:
+        assert_request_preview(preview, request.json_body)
+    assert "Maximum planned requests: 3" in preview
+    assert "Neighbors run only after the exact" in " ".join(preview.split())
+    assert [r.json_body["variables"]["id"] for r in requests] == ["123", "122", "124"]
+    consent_trace.assert_private(SECRET)
 
 
 @pytest.mark.parametrize(
@@ -107,9 +135,14 @@ def test_cli_consent_reports_isolated_named_path(
             monkeypatch.setattr(
                 cli, name, lambda *args, **kwargs: pytest.fail("Unrelated named ACTIVE stage")
             )
-    input_text = consent + "\n" if named else "\n" + consent + "\n\n"
+    input_text = consent + "\n" if named else "\n\n" + consent + "\n"
     result = CliRunner().invoke(cli.app, options, input=input_text)
     assert result.exit_code == 0, (result.exception, result.output)
+    assert result.output.count("PRE-ACTIVE CONTEXT") == 1
+    if interactive:
+        assert result.output.index("PRE-ACTIVE CONTEXT") < result.output.index(
+            "Execute IDOR / BOLA detection?"
+        )
     probes = [
         req
         for req in controlled
@@ -226,6 +259,8 @@ def test_reports_ai_and_console_do_not_send_or_leak(phase_ten_scan, monkeypatch)
 
 
 def test_redirect_credential_scope_and_cookie_isolation(phase_ten_scan, monkeypatch):
+    from gqlsleuth.infrastructure.redirect_consent import RedirectConsent
+
     safe = phase_ten_scan(SDL)[0]
     requests = []
 
@@ -240,11 +275,9 @@ def test_redirect_credential_scope_and_cookie_isolation(phase_ten_scan, monkeypa
                     "set-cookie": "learned=private",
                 },
             )
-        assert (
-            "cookie" not in request.headers
-            and "authorization" not in request.headers
-            and "x-tenant-id" not in request.headers
-        )
+        assert request.headers["cookie"] == SECRET
+        assert request.headers["authorization"] == SECRET
+        assert request.headers["x-tenant-id"] == SECRET
         payload = json.loads(request.content)
         return httpx.Response(200, json={"data": {"order": {"id": payload["variables"]["id"]}}})
 
@@ -258,7 +291,8 @@ def test_redirect_credential_scope_and_cookie_isolation(phase_ten_scan, monkeypa
         seeds=parse_discovery_seeds(["order:id=123"]),
         enabled=True,
         http_settings=HttpClientSettings(
-            custom_headers=(("Cookie", SECRET), ("Authorization", SECRET), ("X-Tenant-ID", SECRET))
+            custom_headers=(("Cookie", SECRET), ("Authorization", SECRET), ("X-Tenant-ID", SECRET)),
+            redirect_consent=RedirectConsent(lambda _: True),
         ),
     )
     result = workflow.execute(preview=workflow.preview, confirmed=True)

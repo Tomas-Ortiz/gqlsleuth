@@ -7,13 +7,22 @@ from typing import Literal
 from gqlsleuth.domain.analysis import InterestPriority
 from gqlsleuth.domain.models import ConfidenceLevel
 from gqlsleuth.presentation.capabilities import capability_wording
+from gqlsleuth.presentation.limitations import null_data_limitations, summarize_issues
 from gqlsleuth.presentation.security_review import candidate_label, candidate_summary
+from gqlsleuth.presentation.terminology import category_label
 from gqlsleuth.reporting.models import ReportContext
 
 DEFAULT_MAX_FINDINGS = 10
 DEFAULT_MAX_MANUAL_REVIEW_ITEMS = 8
 DEFAULT_MAX_LIMITATIONS = 5
 DEFAULT_MAX_AI_INSIGHTS = 3
+
+PRIORITIZED_REVIEW_TITLE = "Prioritized Review"
+PRIORITIZED_REVIEW_NOTICE = (
+    "Manual-review shortlist, not a list of confirmed vulnerabilities. "
+    "Includes schema/input candidates, unrepresented CRITICAL/HIGH-interest operations, "
+    "policy violations and attempted unresolved checks. Detailed candidate sets may overlap."
+)
 
 CAPABILITY_ORDER = (
     "Authentication & Tokens",
@@ -51,6 +60,7 @@ class AssessmentItem:
 class AssessmentPresentationSummary:
     target: str
     mode: str
+    endpoints: tuple[str, ...]
     overview: tuple[tuple[str, str], ...]
     findings: tuple[AssessmentItem, ...]
     additional_policy_violations: int
@@ -70,12 +80,46 @@ class AssessmentPresentationSummary:
             ("Additional policy violations", str(self.additional_policy_violations)),
             ("Scoped controls observed", str(self.scoped_controls_observed)),
             ("Unresolved checks", str(self.unresolved_checks)),
-            ("Manual review candidates", str(self.review_candidate_count)),
+            ("Prioritized review items", str(self.review_candidate_count)),
+        )
+
+    @property
+    def compact_validation_rows(self) -> tuple[tuple[str, str], ...]:
+        """Keep the Finding/review totals; zero-only technical counts remain in detail."""
+        return tuple(
+            row
+            for row in self.validation_rows
+            if row[1] != "0" or row[0] in {"Findings", "Prioritized review items"}
+        )
+
+    @property
+    def validation_notice(self) -> str:
+        return (
+            "Findings apply to the recorded evidence and tested cases."
+            if self.findings
+            else "No deterministic Findings were produced by the executed checks; "
+            "this does not establish target security."
         )
 
 
+def schema_count_label(report: ReportContext, count: int) -> str:
+    """Qualify human operation totals without changing canonical numeric counts."""
+    if not any(endpoint.schema_summary is not None for endpoint in report.endpoints):
+        return "Not assessed"
+    if any(
+        endpoint.schema_retrieval_status == "partial"
+        or (
+            endpoint.confidence in {ConfidenceLevel.CONFIRMED, ConfidenceLevel.PROBABLE}
+            and endpoint.schema_summary is None
+        )
+        for endpoint in report.endpoints
+    ):
+        return f"{count} (partial coverage)"
+    return str(count)
+
+
 def build_assessment(report: ReportContext) -> AssessmentPresentationSummary:
-    """Group existing enums/objects, without reading bodies or recomputing any policy."""
+    """Group retained facts and human qualifications without recomputing any policy."""
     findings = _findings(report)
     events = _validation_items(report)
     represented = {(i.endpoint, i.operation) for i in (*findings, *events)}
@@ -102,7 +146,7 @@ def build_assessment(report: ReportContext) -> AssessmentPresentationSummary:
                 "Sensitive Inputs",
                 operation,
                 "REVIEW",
-                f"{sensitive.category.value.replace('_', ' ')}: "
+                f"{category_label(sensitive.category.value)}: "
                 f"{sensitive.argument}.{sensitive.field}",
                 sensitive.endpoint,
             )
@@ -140,7 +184,8 @@ def build_assessment(report: ReportContext) -> AssessmentPresentationSummary:
             ConfidenceLevel.PROBABLE,
         )
     )
-    introspection = Counter(e.introspection_status or "not_attempted" for e in meaningful)
+    introspection = Counter(e.observed_introspection_status or "not_attempted" for e in meaningful)
+    retrieval = Counter(e.schema_retrieval_status for e in meaningful if e.schema_retrieval_status)
     schemas = tuple(e.schema_summary for e in report.endpoints if e.schema_summary)
     overview: tuple[tuple[str, str], ...] = (
         ("GraphQL endpoints", str(len(meaningful)) + " confirmed / probable"),
@@ -148,9 +193,28 @@ def build_assessment(report: ReportContext) -> AssessmentPresentationSummary:
             "Introspection",
             "; ".join(f"{k.upper()}: {v}" for k, v in introspection.items()) or "Not available",
         ),
-        ("Queries", str(sum(s.query_field_count for s in schemas))),
-        ("Mutations", str(sum(s.mutation_field_count for s in schemas))),
-        ("Subscriptions", str(sum(s.subscription_field_count for s in schemas))),
+        *(
+            (("Schema retrieval", "; ".join(f"{k.upper()}: {v}" for k, v in retrieval.items())),)
+            if retrieval
+            else ()
+        ),
+        ("Queries", schema_count_label(report, sum(s.query_field_count for s in schemas))),
+        ("Mutations", schema_count_label(report, sum(s.mutation_field_count for s in schemas))),
+        (
+            "Subscriptions",
+            schema_count_label(report, sum(s.subscription_field_count for s in schemas)),
+        ),
+    )
+    overview += tuple(
+        (
+            ("Recovery" if endpoint.recovery else "Retrieval path")
+            + (f": {endpoint.endpoint}" if len(meaningful) != 1 else ""),
+            f"PROGRESSIVE — {(endpoint.schema_retrieval_status or 'unknown').upper()}"
+            if endpoint.recovery
+            else endpoint.schema_retrieval_summary,
+        )
+        for endpoint in meaningful
+        if endpoint.schema_retrieval_summary
     )
     for surface, label in (
         ("federation_surface", "Federation"),
@@ -168,41 +232,24 @@ def build_assessment(report: ReportContext) -> AssessmentPresentationSummary:
         if report.active
         else ()
     )
-    limitations = []
+    limitations = list(null_data_limitations(report))
     if not meaningful:
         limitations.append("No confirmed or probable GraphQL endpoint was retained.")
-    if meaningful and any(e.introspection_status != "enabled" for e in meaningful):
+    if meaningful and any(e.observed_introspection_status != "enabled" for e in meaningful):
         limitations.append("Introspection was unavailable for at least one GraphQL endpoint.")
+    if any(e.schema_retrieval_status in {"blocked", "failed"} for e in meaningful):
+        limitations.append("Full schema retrieval was blocked or failed for at least one endpoint.")
+    if any(e.schema_retrieval_status == "partial" for e in meaningful):
+        limitations.append(
+            "Partial schema retrieval was used for at least one endpoint; "
+            "operation and schema coverage may be incomplete."
+        )
     if not schemas:
         limitations.append("No parsed schema was available; operation coverage is limited.")
-    transport_messages = {
-        "HttpTransportError": (
-            "A target connection failed. "
-            "Check the URL, network reachability, proxy and TLS settings."
-        ),
-        "HttpTimeoutError": (
-            "A target request timed out. Check network reachability and the target timeout setting."
-        ),
-        "HttpProxyError": (
-            "A target proxy request failed. Check the proxy configuration and reachability."
-        ),
-        "HttpRedirectError": (
-            "A target request exceeded the redirect limit. Check the target URL and redirects."
-        ),
-    }
-    for issue in report.errors_and_limitations:
-        # Group normalized codes only. Raw target error prose stays in technical details.
-        if issue.code in {"skipped_safety", "not_selected", "blocked_safety"}:
-            continue
-        if issue.code in transport_messages:
-            limitations.append(transport_messages[issue.code])
-            continue
-        limitations.append(
-            f"{capability_wording(issue.stage)}: {issue.code.replace('_', ' ').upper()}."
-        )
+    limitations.extend(summarize_issues(report))
     if any(e.state == "UNRESOLVED" for e in events):
         limitations.append(
-            "Some security checks remain unresolved; see Manual Review and technical details."
+            "Some security checks remain unresolved; see Prioritized Review and technical details."
         )
     for result in (
         report.multiplicity,
@@ -221,11 +268,13 @@ def build_assessment(report: ReportContext) -> AssessmentPresentationSummary:
             limitations.append(
                 "Capability scope/coverage limitations are retained in technical details."
             )
+            break
     if report.ai_interpretation and report.ai_interpretation.context_metadata.context_truncated:
         limitations.append("AI context was truncated; interpretation covers only supplied facts.")
     return AssessmentPresentationSummary(
         report.target.original_url,
         report.mode.value.upper(),
+        tuple(e.endpoint for e in meaningful),
         overview,
         findings,
         sum(e.state == "VIOLATION" for e in events),
@@ -236,7 +285,7 @@ def build_assessment(report: ReportContext) -> AssessmentPresentationSummary:
         manual,
         tuple((str(status).upper(), count) for status, count in queries.items()),
         mutations,
-        tuple(dict.fromkeys(limitations)),
+        tuple(limitations),
     )
 
 

@@ -9,6 +9,7 @@ import pytest
 from rich.console import Console
 from typer.testing import CliRunner
 
+from fixtures.consent_preview import assert_request_preview
 from fixtures.phase24_target import SDL, response_for
 from gqlsleuth import cli
 from gqlsleuth.ai.context import build_ai_context
@@ -57,6 +58,37 @@ def controlled(monkeypatch):
 
     monkeypatch.setattr("httpx._client.HTTPTransport", transport)
     return requests
+
+
+def test_ctrl_c_stops_sensitive_confirmation(controlled, run_interrupted_cli):
+    run_interrupted_cli(
+        ["scan", TARGET, *OPTIONS],
+        controlled,
+        "Execute sensitive input",
+        "\n\n",
+    )
+
+
+def test_default_sensitive_request_and_warning_before_consent(controlled, consent_trace):
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "scan",
+            TARGET,
+            *OPTIONS,
+            "-H",
+            "Authorization: " + SECRET,
+        ],
+        input="\n\ny\n",
+    )
+    assert result.exit_code == 0, result.exception
+    confirmation = consent_trace.confirmation("Execute sensitive input")
+    preview = confirmation.output.split("SENSITIVE INPUT VALIDATION", 1)[1]
+    requests = consent_trace.sent_after(confirmation)
+    assert len(requests) == 1
+    assert_request_preview(preview, requests[0].json_body)
+    assert "This Mutation may change server-side state." in preview
+    consent_trace.assert_private(SECRET)
 
 
 @pytest.mark.parametrize(
@@ -123,7 +155,7 @@ def test_cli_complete_preview_requests_and_reports(
     assert len(confirmations) == int(interactive)
     assert SECRET not in after.output
     for text in (
-        "Sensitive Input Validation",
+        "SENSITIVE INPUT VALIDATION",
         "isStaff",
         "true",
         "DENY",
@@ -194,9 +226,9 @@ def test_active_consents_are_independent(controlled, monkeypatch, phase_ten_scan
     )
     assert result.exit_code == 0, (result.exception, result.output)
     assert calls == [
+        "Execute these 1 selected Mutations?",
         "Execute mutation authorization validation?",
         "Execute sensitive input validation?",
-        "Execute these 1 selected Mutations?",
     ]
     requests = [r[3] for r in controlled if r[3] and r[3]["query"].startswith("mutation")]
     assert len(requests) == 1 and requests[0]["variables"] == {
@@ -332,9 +364,9 @@ def test_safe_named_review_and_disabled_no_chaining(controlled, monkeypatch, tmp
         )
         assert result.exit_code == 0, (result.exception, result.output)
         assert (
-            "Sensitive Input Review" if "--auth-context" in options else "Manual Review"
+            "SENSITIVE INPUT REVIEW" if "--auth-context" in options else "PRIORITIZED REVIEW"
         ) in result.output
-        assert "Sensitive Input Validation" not in result.output
+        assert "SENSITIVE INPUT VALIDATION" not in result.output
     for file in tmp_path.iterdir():
         text = file.read_text(encoding="utf-8")
         assert "Sensitive Input Review" in text and text.count("Safety Notice") == 1

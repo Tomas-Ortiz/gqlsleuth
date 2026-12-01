@@ -3,18 +3,25 @@
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 
 import pytest
 from rich.console import Console
+from rich.status import Status
 from typer.testing import CliRunner
 
 import gqlsleuth.application.reporting as reporting
 import gqlsleuth.cli as cli
 from fixtures.cli_output import plain_cli_output
+from gqlsleuth import __version__
 from gqlsleuth.domain.models import ScanMode
 from gqlsleuth.infrastructure.http import HttpClient
-from gqlsleuth.presentation.console import CONSOLE_THEME, render_scan
+from gqlsleuth.presentation.console import (
+    CONSOLE_THEME,
+    activity_status,
+    render_scan,
+    render_scan_header,
+)
 from gqlsleuth.reporting.builder import build_report
 from gqlsleuth.reporting.models import ReportFormat
 from gqlsleuth.reporting.renderers import render_report
@@ -87,6 +94,52 @@ def invoke(*options):
     return CliRunner().invoke(cli.app, ["scan", "https://example.com", *options])
 
 
+@pytest.mark.parametrize("width,legacy_windows", [(32, False), (32, True), (80, False)])
+def test_compact_startup_header_wraps_on_modern_and_legacy_terminals(width, legacy_windows):
+    encoding = "cp1252" if legacy_windows else "utf-8"
+    buffer = BytesIO()
+    stream = TextIOWrapper(buffer, encoding=encoding, write_through=True)
+    console = Console(
+        file=stream,
+        force_terminal=True,
+        width=width,
+        legacy_windows=legacy_windows,
+        theme=CONSOLE_THEME,
+    )
+    render_scan_header(console, __version__)
+    text = plain_cli_output(buffer.getvalue().decode(encoding).replace("\r\n", "\n"))
+    assert f"GQLSleuth {__version__}" in text
+    assert "Author: Tomás Ortiz" in text
+    assert len(text.splitlines()) <= 5
+    assert all(len(line) <= width for line in text.splitlines())
+
+
+def test_redirected_scan_has_header_and_static_status_without_ansi(completed_cli):
+    result = invoke()
+    assert result.exit_code == 0
+    assert "\x1b[" not in result.stdout
+    assert "Author: Tomás Ortiz" in result.stdout
+    assert result.stdout.index("Author:") < result.stdout.index("Scanning target, please wait...")
+
+
+def test_terminal_status_stops_on_failure(monkeypatch):
+    console = Console(file=StringIO(), force_terminal=True, theme=CONSOLE_THEME)
+    stopped = []
+    original_stop = Status.stop
+
+    def stop(status):
+        original_stop(status)
+        stopped.append(status)
+
+    monkeypatch.setattr(Status, "stop", stop)
+    with (
+        pytest.raises(RuntimeError, match="test failure"),
+        activity_status(console, "Scanning target, please wait..."),
+    ):
+        raise RuntimeError("test failure")
+    assert len(stopped) == 1
+
+
 @pytest.mark.parametrize(
     "options,extensions",
     [
@@ -141,7 +194,7 @@ def test_output_requires_formats_without_changing_verbosity(completed_cli, tmp_p
     assert completed_cli[1] == []
     baseline = invoke()
     reported = invoke(flag, "reports", "-f", "json")
-    assert baseline.stdout == reported.stdout.split("\nReports\n")[0]
+    assert baseline.stdout == reported.stdout.split("\nREPORTS\n")[0]
 
 
 def test_compact_and_verbose_leave_results_requests_and_all_report_formats_identical(
@@ -153,12 +206,13 @@ def test_compact_and_verbose_leave_results_requests_and_all_report_formats_ident
     assert compact.exit_code == verbose.exit_code == long_verbose.exit_code == 0
     assert "Why:" not in compact.stdout
     assert "query {" not in compact.stdout
-    assert "Manual review candidates" in compact.stdout
+    assert "Prioritized review items" in compact.stdout
     assert "Use --verbose for technical details" in compact.stdout
-    assert "Interest score" in verbose.stdout and "query {" in verbose.stdout
-    assert "Query name contains explicit state-changing" in verbose.stdout
+    assert "Deterministic review:" in verbose.stdout and "GENERATED QUERIES" in verbose.stdout
+    assert "canonical JSON report" in verbose.stdout
+    assert "Safe Query execution skipped this query as a precaution" in verbose.stdout
     assert len(compact.stdout) < len(verbose.stdout)
-    assert verbose.stdout.split("\nReports\n")[0] == long_verbose.stdout
+    assert verbose.stdout.split("\nREPORTS\n")[0] == long_verbose.stdout
     for path in (tmp_path / "compact").iterdir():
         assert path.read_bytes() == (tmp_path / "verbose" / path.name).read_bytes()
     assert len(completed_cli[1]) == 3
@@ -176,7 +230,7 @@ def test_plain_narrow_console_wraps_without_mutating_or_interpreting_target_mark
     render_scan(console, safe)
     text = stream.getvalue()
     assert "GraphQL: CONFIRMED" in text
-    assert "Query Execution" in text
+    assert "QUERY EXECUTION" in text
     assert "\x1b[" not in text
     assert "Success 12;" in text
     assert "... 2 additional" in text

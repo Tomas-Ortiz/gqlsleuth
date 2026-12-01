@@ -10,7 +10,12 @@ from graphql.execution.values import get_variable_values
 from gqlsleuth.domain.analysis import OperationKind
 from gqlsleuth.domain.schema import TypeReference
 from gqlsleuth.domain.security_review import SecurityCandidateType
-from gqlsleuth.graphql.query_generation import _placeholder, generate_mutation, generate_query
+from gqlsleuth.graphql.query_generation import (
+    _InputExpansion,
+    _placeholder,
+    generate_mutation,
+    generate_query,
+)
 from gqlsleuth.graphql.schema_parser import parse_introspection_response
 from gqlsleuth.infrastructure.http import HttpClient
 from gqlsleuth.rules.loader import load_bundled_rules
@@ -30,13 +35,13 @@ def generate(sdl, name="inspect", kind=OperationKind.QUERY):
     generator = generate_query if kind is OperationKind.QUERY else generate_mutation
     artifact = generator(schema, operation)
     assert not validate(native, parse(artifact.query_text))
-    assert isinstance(
+    assert not isinstance(
         get_variable_values(
             native,
-            parse(artifact.query_text).definitions[0].variable_definitions,
+            parse(artifact.query_text).definitions[0].variable_definitions or (),
             artifact.variables,
         ),
-        dict,
+        list,
     )
     assert artifact == generator(schema, operation)
     assert artifact == generator(replace(schema, types=tuple(reversed(schema.types))), operation)
@@ -209,6 +214,7 @@ def test_kebab_case_normalization_without_generating_invalid_graphql_names():
         TypeReference.named("String"),
         input_name="email-address",
         active_input_types=frozenset(),
+        expansion=_InputExpansion(),
     ) == ("test@example.com", ())
 
 

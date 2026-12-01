@@ -22,7 +22,7 @@ def build_differential_report(
         timestamp = timestamp.replace(tzinfo=UTC)
     timestamp = timestamp.astimezone(UTC)
     return DifferentialReportContext(
-        1,
+        2,
         __version__,
         timestamp,
         result.target,
@@ -80,8 +80,9 @@ def differential_sections(report: DifferentialReportContext) -> tuple[ReportSect
             for endpoint in scan.endpoints:
                 entries.append(
                     ReportEntry(
-                        endpoint.endpoint,
+                        "GraphQL surface",
                         details=(
+                            ("Endpoint", endpoint.endpoint),
                             (
                                 "GraphQL confidence",
                                 endpoint.confidence.value.upper()
@@ -90,9 +91,18 @@ def differential_sections(report: DifferentialReportContext) -> tuple[ReportSect
                             ),
                             (
                                 "Introspection",
-                                endpoint.introspection_status.upper()
-                                if endpoint.introspection_status
+                                endpoint.observed_introspection_status.upper()
+                                if endpoint.observed_introspection_status
                                 else "Not observed",
+                            ),
+                            (
+                                "Schema retrieval",
+                                (endpoint.schema_retrieval_status or "not_attempted").upper(),
+                            ),
+                            *(
+                                (("Retrieval detail", endpoint.schema_retrieval_reason),)
+                                if endpoint.schema_retrieval_reason
+                                else ()
                             ),
                             (
                                 "Query fields",
@@ -124,7 +134,7 @@ def differential_sections(report: DifferentialReportContext) -> tuple[ReportSect
                                 else "No execution result",
                             ),
                             (
-                                "Attempted (execution evidence)",
+                                "Execution attempted",
                                 "Yes" if execution and execution.attempted else "No",
                             ),
                             (

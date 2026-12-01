@@ -1,6 +1,13 @@
 """Human-only assessment hierarchy. Canonical report models/JSON stay untouched."""
 
-from gqlsleuth.presentation.assessment import build_assessment
+from gqlsleuth.presentation.assessment import (
+    PRIORITIZED_REVIEW_NOTICE,
+    PRIORITIZED_REVIEW_TITLE,
+    build_assessment,
+)
+from gqlsleuth.presentation.endpoints import endpoint_groups
+from gqlsleuth.presentation.limits import MAX_HUMAN_INVENTORY_ITEMS, showing_notice
+from gqlsleuth.reporting.endpoint_context import inherit_review_endpoint
 from gqlsleuth.reporting.models import ReportContext
 from gqlsleuth.reporting.presentation import ReportEntry, ReportSection, technical_sections
 
@@ -9,7 +16,6 @@ TECHNICAL_GROUPS = (
         "Discovery & Schema",
         (
             "Scan Overview",
-            "Executive Scan Summary",
             "GraphQL Discovery and Confirmation",
             "Introspection",
             "Schema Summary",
@@ -18,7 +24,7 @@ TECHNICAL_GROUPS = (
     (
         "Attack Surface",
         (
-            "Security Review Candidates",
+            "Operation Review",
             "GraphQL Security Review",
             "Sensitive Input Review",
             "Generated Queries",
@@ -95,9 +101,11 @@ def assessment_sections(report: ReportContext) -> tuple[ReportSection, ...]:
             "Assessment Summary",
             rows=(
                 ("Target", summary.target),
+                *(("GraphQL endpoint", endpoint) for endpoint in summary.endpoints),
                 ("Mode", summary.mode),
                 *summary.validation_rows,
             ),
+            paragraphs=(summary.validation_notice,),
         ),
         ReportSection("GraphQL Attack Surface", rows=summary.overview),
     ]
@@ -130,20 +138,44 @@ def assessment_sections(report: ReportContext) -> tuple[ReportSection, ...]:
     if summary.manual_review:
         sections.append(
             ReportSection(
-                "Manual Review",
+                PRIORITIZED_REVIEW_TITLE,
                 paragraphs=(
+                    PRIORITIZED_REVIEW_NOTICE,
                     "Review interest and structural candidates are not vulnerability "
                     "severity or Findings.",
                 ),
-                table_headers=("Kind", "Capability", "Operation", "Review"),
-                table_rows=tuple(
-                    (i.state, i.capability, i.operation, i.label) for i in summary.manual_review
+                children=tuple(
+                    ReportSection(
+                        "",
+                        endpoint=endpoint,
+                        table_headers=("Kind", "Capability", "Operation", "Review"),
+                        table_rows=tuple(
+                            (i.state, i.capability, i.operation, i.label) for i in items
+                        ),
+                    )
+                    for endpoint, items in endpoint_groups(
+                        summary.manual_review, lambda item: item.endpoint
+                    )
                 ),
             )
         )
+    if summary.limitations:
+        limitations = summary.limitations[:MAX_HUMAN_INVENTORY_ITEMS]
+        if len(summary.limitations) > MAX_HUMAN_INVENTORY_ITEMS:
+            limitations += (
+                showing_notice(MAX_HUMAN_INVENTORY_ITEMS, len(summary.limitations), "limitations"),
+            )
+        sections.append(ReportSection("Important Limitations", paragraphs=limitations))
     sections.extend(s for s in technical if s.title == "AI-Assisted Interpretation")
     sections.append(
         ReportSection("Detailed Technical Results", children=grouped_technical_sections(technical))
     )
     sections.extend(s for s in technical if s.title == "Safety Notice")
-    return tuple(sections)
+    represented = (
+        set(summary.endpoints)
+        | {item.endpoint for item in summary.manual_review if item.endpoint}
+        | {item.endpoint for item in report.review_candidates}
+    )
+    represented.update(url for _, url in report.ai_endpoint_urls if report.ai_interpretation)
+    inherited = summary.endpoints[0] if len(summary.endpoints) == len(represented) == 1 else None
+    return tuple(inherit_review_endpoint(section, inherited) for section in sections)

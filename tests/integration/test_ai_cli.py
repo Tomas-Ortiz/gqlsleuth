@@ -1,21 +1,26 @@
 """Offline CLI sequencing and AI fallback without altering completed scan behavior."""
 
 import json
+from contextlib import contextmanager
 from copy import deepcopy
+from io import StringIO
 
 import httpx
 import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
 import gqlsleuth.cli as cli
 from fixtures.ai_response import security_answer_fields
+from fixtures.cli_output import plain_cli_output
+from gqlsleuth import __version__
 from gqlsleuth.ai.models import AIContext
-from gqlsleuth.ai.prompt import execution_summary
 from gqlsleuth.application.active_execution import execute_selected_mutations
 from gqlsleuth.application.ai_assistance import interpret_completed_scan
 from gqlsleuth.domain.models import ScanMode
 from gqlsleuth.infrastructure.http import HttpClient
 from gqlsleuth.infrastructure.ollama import OllamaClient
+from gqlsleuth.presentation.console import CONSOLE_THEME
 
 
 @pytest.fixture
@@ -27,7 +32,7 @@ def ai_cli(phase_ten_scan, monkeypatch, tmp_path):
     target_requests = []
     ai_requests = []
     results = []
-    behavior = {"fail": False}
+    behavior = {"fail": None}
 
     def scan(target, *, mode=ScanMode.SAFE, http_settings=None):
         events.append("safe")
@@ -48,15 +53,19 @@ def ai_cli(phase_ten_scan, monkeypatch, tmp_path):
 
     def ollama_handler(request):
         ai_requests.append(json.loads(request.content))
+        if behavior.get("interrupt_at") == len(ai_requests):
+            raise KeyboardInterrupt
+        if behavior["fail"] == "transport":
+            raise httpx.RemoteProtocolError("Private error detail", request=request)
         if behavior["fail"]:
             raise httpx.ConnectError("Private error detail", request=request)
         context = AIContext.model_validate_json(ai_requests[-1]["messages"][1]["content"])
         payload = {
             **security_answer_fields(context),
-            "scan_summary": {"text": execution_summary(context), "operations": []},
-            "operation_review": [],
             "limitations": [],
         }
+        if len(ai_requests) <= behavior.get("invalid_count", 0):
+            payload["extra"] = "REJECTED_CANARY"
         return httpx.Response(
             200,
             json={
@@ -70,11 +79,11 @@ def ai_cli(phase_ten_scan, monkeypatch, tmp_path):
             },
         )
 
-    def interpret(result):
+    def interpret(result, **options):
         events.append("ai")
         before = deepcopy(result)
         output = interpret_completed_scan(
-            result, client=OllamaClient(transport=httpx.MockTransport(ollama_handler))
+            result, client=OllamaClient(transport=httpx.MockTransport(ollama_handler)), **options
         )
         assert result == before
         return output
@@ -87,6 +96,47 @@ def ai_cli(phase_ten_scan, monkeypatch, tmp_path):
     return events, target_requests, ai_requests, results, behavior
 
 
+@pytest.mark.parametrize("mode", ["safe", "active"])
+@pytest.mark.parametrize("verbose", [False, True])
+@pytest.mark.parametrize("invalid_count", [1, 10])
+def test_regeneration_progress_and_reports_follow_all_scanning(
+    ai_cli, tmp_path, mode, verbose, invalid_count
+):
+    events, targets, requests, _, behavior = ai_cli
+    behavior["invalid_count"] = invalid_count
+    result = invoke(mode, ai=True, reports=True, verbose=verbose, input="1\ny\n")
+    assert result.exit_code == 0, result.exception
+    text = " ".join(plain_cli_output(result.stdout).split())
+    assert "Generating AI-assisted interpretation..." in text
+    assert "Regenerating (2/10)..." in text
+    assert ("invalid_schema" in text) is verbose
+    assert "REJECTED_CANARY" not in text
+    assert len(requests) == min(invalid_count + 1, 10)
+    assert len(targets) == int(mode == "active")
+    assert events == (["safe", "active_complete", "ai"] if mode == "active" else ["safe", "ai"])
+    if invalid_count == 10:
+        assert "could not produce a valid interpretation after 10 attempts" in text
+        assert "Deterministic scan completed normally" in text
+    else:
+        assert text.count("AI-ASSISTED INTERPRETATION") == 1
+    report = json.loads(next((tmp_path / "gqlsleuth-reports").glob("*.json")).read_text("utf8"))
+    ai_result = report["ai_interpretation"]
+    assert ai_result["attempt_count"] == len(requests)
+    assert ai_result["validation_failures"] == ["invalid_schema"] * invalid_count
+
+
+@pytest.mark.parametrize("interrupt_at", [1, 2])
+def test_ctrl_c_in_ai_generation_aborts_scan_without_regeneration(ai_cli, interrupt_at, tmp_path):
+    _, targets, requests, _, behavior = ai_cli
+    behavior.update(invalid_count=5, interrupt_at=interrupt_at)
+    result = invoke("safe", ai=True, reports=True)
+    assert result.exit_code == 130
+    assert "Scan cancelled by user." in result.stdout
+    assert "Traceback" not in result.stdout
+    assert len(requests) == interrupt_at and targets == []
+    assert not (tmp_path / "gqlsleuth-reports").exists()
+
+
 def invoke(mode, *, ai=False, reports=False, input="\n", verbose=False):
     options = ["scan", "https://example.com", "--mode", mode]
     if ai:
@@ -96,7 +146,74 @@ def invoke(mode, *, ai=False, reports=False, input="\n", verbose=False):
     if reports:
         for format in ("json", "markdown", "html"):
             options.extend(["--format", format])
-    return CliRunner().invoke(cli.app, options, input="\n" + input)
+    return CliRunner().invoke(cli.app, options, input=input + "\n")
+
+
+@pytest.mark.parametrize("mode", ["safe", "active"])
+@pytest.mark.parametrize("ai", [False, True])
+@pytest.mark.parametrize("verbose", [False, True])
+def test_scan_header_and_terminal_status_lifetimes(ai_cli, monkeypatch, mode, ai, verbose):
+    stream = StringIO()
+    console = Console(file=stream, force_terminal=True, width=80, theme=CONSOLE_THEME)
+    monkeypatch.setattr(cli, "console", console)
+    original_status = console.status
+    running = []
+    activities = []
+
+    @contextmanager
+    def tracked_status(message, **kwargs):
+        assert not running
+        assert kwargs["spinner"] == "line"
+        with original_status(message, **kwargs) as status:
+            running.append(str(message))
+            activities.append(str(message))
+            try:
+                yield status
+            finally:
+                running.clear()
+
+    monkeypatch.setattr(console, "status", tracked_status)
+    original_scan = cli.run_safe_execution_scan
+    original_interpret = cli.interpret_completed_scan
+
+    def scan(*args, **kwargs):
+        assert running == ["Scanning target, please wait..."]
+        already_displayed = plain_cli_output(stream.getvalue())
+        assert f"GQLSleuth {__version__}" in already_displayed
+        assert "Author: Tomás Ortiz" in already_displayed
+        return original_scan(*args, **kwargs)
+
+    def interpret(*args, **kwargs):
+        assert running == ["Generating AI-assisted interpretation..."]
+        return original_interpret(*args, **kwargs)
+
+    def require_idle(function):
+        def checked(*args, **kwargs):
+            assert not running, "Status must stop before presentation or interaction"
+            return function(*args, **kwargs)
+
+        return checked
+
+    monkeypatch.setattr(cli, "run_safe_execution_scan", scan)
+    monkeypatch.setattr(cli, "interpret_completed_scan", interpret)
+    for name in dir(cli):
+        if name.startswith("render_"):
+            monkeypatch.setattr(cli, name, require_idle(getattr(cli, name)))
+    monkeypatch.setattr(cli.typer, "prompt", require_idle(cli.typer.prompt))
+    monkeypatch.setattr(cli.typer, "confirm", require_idle(cli.typer.confirm))
+    monkeypatch.setattr(cli, "generate_reports", require_idle(cli.generate_reports))
+    result = invoke(mode, ai=ai, reports=True, input="1\ny\n", verbose=verbose)
+    assert result.exit_code == 0, result.exception
+    assert activities == ["Scanning target, please wait..."] + (
+        ["Generating AI-assisted interpretation..."] if ai else []
+    )
+    assert not running
+    text = plain_cli_output(stream.getvalue())
+    assert text.count("Author: Tomás Ortiz") == 1
+    if mode == "active":
+        assert text.index("Author: Tomás Ortiz") < text.index("ACTIVE mode:")
+        assert len(ai_cli[1]) == 1
+    assert len(ai_cli[2]) == int(ai)
 
 
 @pytest.mark.parametrize("mode", ["safe", "active"])
@@ -128,10 +245,12 @@ def test_one_ai_inference_follows_completed_safe_and_active_behavior(
     events.clear()
     result = invoke(mode, ai=True, input=selection, verbose=verbose)
     assert result.exit_code == baseline.exit_code == 0
-    displayed = result.stdout.replace(
-        "AI assistance: interpreting the completed scan with local qwen3:8b...\n", ""
-    )
-    assert displayed.split("\nAI-Assisted Interpretation")[0] == baseline.stdout
+    displayed = result.stdout.replace("Generating AI-assisted interpretation...\n", "")
+    # Unified operation blocks now contain optional AI prose. The preceding deterministic
+    # assessment and exact target request sequence must still remain identical.
+    prefix = displayed.split("OPERATION REVIEW", 1)[0]
+    prefix = "\n".join(line for line in prefix.split("\n") if not line.startswith("AI attempt "))
+    assert prefix == baseline.stdout.split("OPERATION REVIEW", 1)[0]
     assert events == (["safe", "active_complete", "ai"] if mode == "active" else ["safe", "ai"])
     assert len(ai_requests) == 1
     assert len(target_requests) == mutation_count * 2
@@ -139,17 +258,17 @@ def test_one_ai_inference_follows_completed_safe_and_active_behavior(
     context = json.loads(ai_requests[0]["messages"][1]["content"])
     assert context["counts"]["mutation_requests"] == mutation_count
     prompt = ai_requests[0]["messages"][0]["content"]
-    assert f"{mutation_count} Mutation requests" in prompt
-    assert ("ZERO ordinary Phase 10 Mutations were attempted" in prompt) is (mutation_count == 0)
+    assert "ordinary totals exclude specialized probes" in prompt
+    assert "application renders execution totals" in prompt
     if mode == "active":
         assert results[-1].selected_indices == ((1,) if mutation_count else ())
         assert results[-1].confirmed is bool(mutation_count)
-    assert "AI-Assisted Interpretation" in result.stdout
-    assert "Model-generated interpretation" in result.stdout
+    assert "AI-ASSISTED INTERPRETATION" in result.stdout
+    assert "AI-generated interpretation" in result.stdout
     assert "HIDDEN_REASONING_CANARY" not in result.stdout
 
 
-@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("fail", [None, "connection", "transport"])
 def test_optional_ai_reports_preserve_deterministic_data_even_on_failure(ai_cli, tmp_path, fail):
     ai_cli[-1]["fail"] = fail
     result = invoke("active", ai=True, reports=True)
@@ -175,3 +294,7 @@ def test_optional_ai_reports_preserve_deterministic_data_even_on_failure(ai_cli,
         assert "AI assistance unavailable" in result.stdout
         assert "Deterministic scan completed normally" in " ".join(result.stdout.split())
         assert "Traceback" not in result.output
+        if fail == "transport":
+            assert report["ai_interpretation"]["error_code"] == "transport_failed"
+            assert "service became unavailable during inference" in " ".join(result.stdout.split())
+            assert "Could not connect" not in result.stdout

@@ -1,6 +1,7 @@
 """Allowlisted AI input and bounded interpretation models, separate from Evidence."""
 
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Literal
@@ -29,10 +30,19 @@ from gqlsleuth.domain.subscriptions import SubscriptionOutcome, SubscriptionProt
 MAX_AI_OPERATIONS = 12
 MAX_CONTEXT_BYTES = 12_000
 DEFAULT_AI_MODEL = "qwen3:8b"
-AI_NOTICE = "Model-generated interpretation — not evidence or vulnerability confirmation."
+DEFAULT_AI_TIMEOUT_SECONDS = 600.0
+MAX_AI_SUMMARY_CHARACTERS = 800
+MAX_AI_ATTEMPTS = 10
+AI_NOTICE = (
+    "AI-generated interpretation. It may be incomplete, inaccurate, or contain unsupported "
+    "inferences. Treat it as analyst assistance only and validate it against GQLSleuth's "
+    "deterministic facts and evidence. It is not evidence, a Finding, "
+    "or vulnerability confirmation."
+)
 
 
 class AIAnalysisStatus(StrEnum):
+    NOT_RUN = "not_run"
     SUCCESS = "success"
     UNAVAILABLE = "unavailable"
     HTTP_ERROR = "http_error"
@@ -116,6 +126,10 @@ class AITokenMetadata(AIModel):
 class AISecurityFact(AIModel):
     """Explicit semantic fields only: no free-form target text or Evidence containers."""
 
+    # Opaque endpoint identity; never a target URL. With kind/name this scopes an
+    # operation fact; without name the fact remains endpoint-wide (or global).
+    endpoint: Annotated[str, Field(pattern=r"^endpoint_[1-9][0-9]*$", strict=True)] | None = None
+
     security_fact_ref: FactReference = "SF1"
     capability: AICapability
     category: AIFactCategory
@@ -182,6 +196,18 @@ class AICapabilityCoverage(AIModel):
     attempts: Count = 0
 
 
+class AIOperationStructure(AIModel):
+    """Bounded schema identifiers only, never input values or schema descriptions."""
+
+    returns_list: bool
+    input_paths: tuple[
+        Annotated[tuple[GraphQLName, ...], Field(min_length=1, max_length=3)], ...
+    ] = Field(default=(), max_length=8)
+    inputs_truncated: bool = False
+    nested_list_fields: tuple[GraphQLName, ...] = Field(default=(), max_length=4)
+    nested_lists_truncated: bool = False
+
+
 class AIOperation(AIModel):
     """Only structural identifiers, deterministic rankings, and normalized states."""
 
@@ -201,6 +227,8 @@ class AIOperation(AIModel):
     selectable: bool
     selected: bool
     mutation_decision: MutationDecision | None
+    # Context-only schema projection; omitted from public reference/report serialization.
+    schema_structure: AIOperationStructure | None = None
 
 
 class AISchemaSummary(AIModel):
@@ -211,6 +239,7 @@ class AISchemaSummary(AIModel):
     queries: int
     mutations: int
     subscriptions: int
+    schema_retrieval: Literal["retrieved", "partial"] = "retrieved"
 
 
 class AIContextMetadata(AIModel):
@@ -242,56 +271,163 @@ class AIContext(AIModel):
     security_facts: tuple[AISecurityFact, ...] = ()
 
 
-AIText = Annotated[str, Field(strict=True, min_length=1, max_length=600)]
 OperationReference = Annotated[str, Field(strict=True, min_length=1, max_length=180)]
 
 
-class AIStatement(AIModel):
-    """References live in explicit fields, including summary and limitations."""
-
-    text: AIText
-    operations: tuple[OperationReference, ...] = Field(max_length=MAX_AI_OPERATIONS)
-    security_facts: tuple[FactReference, ...] = Field(default=(), max_length=8)
+class AIOperationReference(AIModel):
+    kind: Literal["operation"]
+    ref: OperationReference
 
 
-class AIOperationExplanation(AIModel):
+class AISecurityFactReference(AIModel):
+    kind: Literal["security_fact"]
+    ref: FactReference
+
+
+AIReference = Annotated[AIOperationReference | AISecurityFactReference, Field(discriminator="kind")]
+
+
+class AIReferences(AIModel):
+    """One structural bound across both exact reference kinds."""
+
+    references: tuple[AIReference, ...] = Field(
+        max_length=3, json_schema_extra={"uniqueItems": True}
+    )
+
+    @property
+    def operations(self) -> tuple[str, ...]:
+        return tuple(item.ref for item in self.references if item.kind == "operation")
+
+    @property
+    def security_facts(self) -> tuple[str, ...]:
+        return tuple(item.ref for item in self.references if item.kind == "security_fact")
+
+
+class AISummaryInterpretation(AIReferences):
+    text: Annotated[
+        str,
+        Field(
+            strict=True,
+            min_length=1,
+            max_length=800,
+            description="2-4 complete sentences, normally 180-350 characters total. "
+            "Interpret review themes, not counts or outcomes. "
+            "Finish naturally well before the 800-character ceiling.",
+        ),
+    ]
+
+
+class AIOperationInterpretation(AIModel):
     operation: OperationReference
-    explanation: AIText
+    interpretation: Annotated[
+        str,
+        Field(
+            strict=True,
+            min_length=1,
+            max_length=300,
+            description="One to three concise complete sentences explaining the supplied "
+            "observation, its relevance and what remains unknown, not follow-up instructions. "
+            "Prefer exactly attributed review candidates over generic categories; a neutral "
+            "ordinary-operation role is valid. Interest is not risk/severity; "
+            "schema roles and conditional effects are not runtime observations.",
+        ),
+    ]
+    manual_follow_up: Annotated[
+        str,
+        Field(
+            strict=True,
+            min_length=1,
+            max_length=220,
+            description="One short, specific authorized non-destructive manual-review direction, "
+            "preferably 'Verify whether ...'. Do not repeat the interpretation, assert missing "
+            "controls or imply validation was performed. A neutral limited follow-up is valid "
+            "when no targeted issue is supported. Finish naturally.",
+        ),
+    ]
 
 
-class AILimitation(AIStatement):
-    text: Annotated[str, Field(strict=True, min_length=1, max_length=500)]
+class AIReviewInsight(AIReferences):
+    references: tuple[AIReference, ...] = Field(
+        min_length=2, max_length=3, json_schema_extra={"uniqueItems": True}
+    )
+    interpretation: Annotated[str, Field(strict=True, min_length=1, max_length=350)]
+    manual_follow_up: Annotated[str, Field(strict=True, min_length=1, max_length=220)]
 
 
-class AISecuritySummary(AIModel):
-    text: Annotated[str, Field(strict=True, min_length=1, max_length=800)]
-    security_facts: tuple[FactReference, ...] = Field(max_length=8)
-
-
-class AISecurityFactReview(AIModel):
-    security_fact_ref: FactReference
-    interpretation: Annotated[str, Field(strict=True, min_length=1, max_length=450)]
-    manual_follow_up: Annotated[str, Field(strict=True, min_length=1, max_length=350)]
-
-
-class AIControlObservation(AIModel):
-    security_fact_ref: FactReference
-    text: Annotated[str, Field(strict=True, min_length=1, max_length=400)]
-
-
-class AICrossCapabilityInsight(AIModel):
-    security_facts: tuple[FactReference, ...] = Field(min_length=2, max_length=4)
-    text: Annotated[str, Field(strict=True, min_length=1, max_length=500)]
+class AIInterpretiveLimitation(AIReferences):
+    text: Annotated[
+        str,
+        Field(
+            strict=True,
+            min_length=1,
+            max_length=500,
+            description="One material supported coverage limitation, normally 150-300 characters; "
+            "finish naturally with punctuation well below the ceiling. "
+            "Zero discovered Mutations is not unexecuted discovered Mutations; bounded AI "
+            "context/input paths are not incomplete schema discovery. Categories do not "
+            "establish runtime sensitivity. No ellipsis or guessed cause.",
+        ),
+    ]
 
 
 class AIInterpretation(AIModel):
-    scan_summary: AIStatement
-    security_summary: AISecuritySummary
-    security_fact_reviews: tuple[AISecurityFactReview, ...] = Field(max_length=8)
-    control_observations: tuple[AIControlObservation, ...] = Field(max_length=6)
-    cross_capability_insights: tuple[AICrossCapabilityInsight, ...] = Field(max_length=4)
-    operation_review: tuple[AIOperationExplanation, ...] = Field(max_length=8)
-    limitations: tuple[AILimitation, ...] = Field(max_length=8)
+    """V2 generated contract; deterministic metadata and telemetry are application-owned."""
+
+    summary_interpretation: AISummaryInterpretation
+    operation_interpretations: tuple[AIOperationInterpretation, ...] = Field(max_length=12)
+    review_insights: tuple[AIReviewInsight, ...] = Field(max_length=3)
+    limitations: tuple[AIInterpretiveLimitation, ...] = Field(max_length=2)
+
+
+class AIReferenceProjection(AIModel):
+    """Exact supplied references only; no result graph or private request material."""
+
+    operations: tuple[AIOperation, ...] = ()
+    security_facts: tuple[AISecurityFact, ...] = ()
+
+
+@dataclass(frozen=True)
+class AIProviderUsage:
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    completion_token_limit: int | None = None
+    completion_tokens_remaining: int | None = None
+    context_token_limit: int | None = None
+    approx_context_tokens_remaining: int | None = None
+    done_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class AIAttemptUsage:
+    attempt: int
+    usage: AIProviderUsage
+    validation_failure: str | None = None
+    provider_failure: str | None = None
+
+
+@dataclass(frozen=True)
+class AISessionUsage:
+    total_prompt_tokens: int | None
+    total_completion_tokens: int | None
+    max_completion_tokens: int | None
+    output_limit_hit_count: int
+    done_reason_counts: tuple[tuple[str, int], ...]
+    accepted_attempt: int | None
+    accepted_attempt_prompt_tokens: int | None
+    accepted_attempt_completion_tokens: int | None
+
+
+@dataclass(frozen=True)
+class AIWithheldField:
+    """Content-free field decision for human quality accounting, not generated AI data."""
+
+    section: Literal[
+        "summary_interpretation", "operation_interpretations", "review_insights", "limitations"
+    ]
+    index: int
+    field: Literal["text", "interpretation", "manual_follow_up"]
+    # Codes explain this decision without changing its field identity/counting.
+    rule_codes: tuple[str, ...] = dataclass_field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -304,6 +440,26 @@ class AIInterpretationResult:
     interpretation: AIInterpretation | None = None
     error_code: str | None = None
     error_message: str | None = None
+    attempt_count: int = 0
+    validation_failures: tuple[str, ...] = ()
+    ai_contract_version: int = 2
+    references: AIReferenceProjection = AIReferenceProjection()
+    execution_summary: str | None = None
+    attempts: tuple[AIAttemptUsage, ...] = ()
+    usage: AISessionUsage | None = None
+    quality_warnings: tuple[str, ...] = ()
+    # None means accounting was not performed (provider failure or older caller).
+    # Presentation-only: excluded from canonical report serialization.
+    withheld_fields: tuple[AIWithheldField, ...] | None = None
+
+
+@dataclass(frozen=True)
+class AIProgress:
+    """Content-free application progress; presentation belongs to the caller."""
+
+    attempt: int
+    state: Literal["started", "rejected", "accepted"]
+    validation_code: str | None = None
 
 
 class AIServiceError(Exception):
@@ -312,4 +468,13 @@ class AIServiceError(Exception):
     def __init__(self, status: AIAnalysisStatus, code: str, message: str) -> None:
         super().__init__(message)
         self.status = status
+        self.code = code
+
+
+class AIValidationError(ValueError):
+    """Safe validation diagnostics: static stage/code only, never model text or input."""
+
+    def __init__(self, stage: Literal["json", "schema", "reference", "facts"], code: str) -> None:
+        super().__init__(f"AI interpretation failed {stage} validation ({code}).")
+        self.stage = stage
         self.code = code

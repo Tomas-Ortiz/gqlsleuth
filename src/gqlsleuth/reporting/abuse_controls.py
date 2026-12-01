@@ -3,6 +3,8 @@
 import json
 
 from gqlsleuth.domain.abuse_controls import AbuseControlResult
+from gqlsleuth.presentation.limits import JSON_DETAIL_NOTICE
+from gqlsleuth.presentation.terminology import category_label
 from gqlsleuth.reporting.presentation import ReportEntry, ReportSection
 
 
@@ -10,6 +12,8 @@ def abuse_control_sections(result: AbuseControlResult) -> tuple[ReportSection, .
     entries = []
     for candidate in result.candidates:
         selected = result.selected == candidate
+        if not selected:
+            continue
         entries.append(
             ReportEntry(
                 f"{candidate.operation.kind.value} {candidate.operation.name}",
@@ -20,7 +24,10 @@ def abuse_control_sections(result: AbuseControlResult) -> tuple[ReportSection, .
                         "Review priority",
                         candidate.operation.priority.value.replace("_", " ").upper(),
                     ),
-                    ("Categories", ", ".join(c.value for c in candidate.operation.categories)),
+                    (
+                        "Categories",
+                        ", ".join(category_label(c.value) for c in candidate.operation.categories),
+                    ),
                     (
                         "Baseline",
                         f"{candidate.baseline_status.value.upper()} / "
@@ -43,6 +50,7 @@ def abuse_control_sections(result: AbuseControlResult) -> tuple[ReportSection, .
             ReportEntry(
                 f"Attempt {attempt.attempt_index}",
                 details=(
+                    ("Endpoint", attempt.operation.endpoint),
                     ("Outcome", attempt.outcome.value.upper()),
                     ("Execution status", attempt.repeat_status.value.upper()),
                     (
@@ -75,8 +83,14 @@ def abuse_control_sections(result: AbuseControlResult) -> tuple[ReportSection, .
     sections = [
         ReportSection(
             "Rate Limiting & Abuse Controls",
-            paragraphs=(result.operator_policy, result.scope_limitation, *result.limitations),
+            paragraphs=(
+                result.operator_policy,
+                result.scope_limitation,
+                *result.limitations,
+                JSON_DETAIL_NOTICE,
+            ),
             rows=(
+                ("Candidates", str(len(result.candidates))),
                 ("Confirmed", str(result.confirmed)),
                 (
                     "Planned repeats",
@@ -91,6 +105,18 @@ def abuse_control_sections(result: AbuseControlResult) -> tuple[ReportSection, .
                     else "None observed",
                 ),
             ),
+            table_headers=("Operation", "Selected", "Baseline", "Planned repeats", "Endpoint"),
+            table_rows=tuple(
+                (
+                    f"{candidate.operation.kind.value} {candidate.operation.name}",
+                    "Yes" if result.selected == candidate else "No",
+                    f"{candidate.baseline_status.value.upper()} / "
+                    f"HTTP {candidate.baseline_http_status}",
+                    str(candidate.planned_attempts),
+                    candidate.endpoint,
+                )
+                for candidate in result.candidates
+            ),
             entries=tuple(entries),
         )
     ]
@@ -102,6 +128,7 @@ def abuse_control_sections(result: AbuseControlResult) -> tuple[ReportSection, .
                     ReportEntry(
                         "Rate limiting / abuse-control weakness",
                         details=(
+                            ("Endpoint", item.operation.endpoint),
                             ("Operation", f"{item.operation.kind.value} {item.operation.name}"),
                             (
                                 "Planned / completed",

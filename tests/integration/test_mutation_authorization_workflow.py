@@ -10,6 +10,7 @@ from rich.console import Console
 from typer.testing import CliRunner
 
 from fixtures.cli_output import plain_cli_output
+from fixtures.consent_preview import assert_request_preview
 from fixtures.phase23_target import SDL, response_for
 from gqlsleuth import cli
 from gqlsleuth.ai.context import build_ai_context
@@ -52,6 +53,37 @@ def controlled(monkeypatch):
 
     monkeypatch.setattr("httpx._client.HTTPTransport", transport)
     return requests
+
+
+def test_ctrl_c_stops_mutation_authorization_confirmation(controlled, run_interrupted_cli):
+    run_interrupted_cli(
+        ["scan", TARGET, *OPTIONS],
+        controlled,
+        "Execute mutation authorization",
+        "\n\n",
+    )
+
+
+def test_default_mutation_policy_request_and_warning_before_consent(controlled, consent_trace):
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "scan",
+            TARGET,
+            *OPTIONS,
+            "-H",
+            "Authorization: " + SECRET,
+        ],
+        input="\n\ny\n",
+    )
+    assert result.exit_code == 0, result.exception
+    confirmation = consent_trace.confirmation("Execute mutation authorization")
+    preview = confirmation.output.split("MUTATION AUTHORIZATION VALIDATION", 1)[1]
+    requests = consent_trace.sent_after(confirmation)
+    assert len(requests) == 1
+    assert_request_preview(preview, requests[0].json_body)
+    assert "This request may modify server-side state." in preview
+    consent_trace.assert_private(SECRET)
 
 
 @pytest.mark.parametrize(
@@ -114,9 +146,9 @@ def test_cli_preview_confirmation_reports_and_disabled_invariance(
     assert controlled[: len(original)] == original
     assert len(controlled) == len(original) + count
     assert len(confirmations) == int(interactive)
-    assert "Active Mutation candidates" in result.output
+    assert "ACTIVE MUTATION CANDIDATES" in result.output
     for text in (
-        "Mutation Authorization Validation",
+        "MUTATION AUTHORIZATION VALIDATION",
         "Target identifier",
         "123",
         "DENY",
@@ -179,9 +211,9 @@ def test_three_active_consents_and_budgets_are_independent(controlled, monkeypat
     )
     assert result.exit_code == 0, (result.exception, result.output)
     assert calls == [
+        "Execute these 1 selected Mutations?",
         "Execute bounded sequential object discovery?",
         "Execute mutation authorization validation?",
-        "Execute these 1 selected Mutations?",
     ]
     mutations = [
         item[3] for item in controlled if item[3] and item[3]["query"].startswith("mutation")
