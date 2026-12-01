@@ -665,6 +665,38 @@ contract including exact per-operation coverage, reports quality flags, attempts
 and token usage, and never
 downloads a model. It is not part of normal pytest/CI.
 
+### AI performance and virtual machine limitations
+
+For routine assessments in a Kali Linux VM without GPU access, omit `--ai`. Deterministic
+discovery, scanning, security checks, and reporting work without Ollama.
+
+Ollama supports CPU-only inference when a supported GPU is unavailable. With `qwen3:8b`, a
+generation can take several minutes or time out. Regeneration for structured output adds time
+to the AI stage. Ollama can still be generating text after deterministic scanning finishes.
+
+A Kali guest in VirtualBox may lack CUDA access to the host's NVIDIA GPU. VirtualBox 3D
+acceleration serves guest graphics applications. CUDA inference requires compute access to a
+supported GPU. Extra virtual CPUs or RAM may still leave inference much slower than GPU inference.
+[VirtualBox hardware-accelerated graphics](https://docs.oracle.com/en/virtualization/virtualbox/7.2/user/guestadditions.html).
+
+For AI-assisted interpretation, prefer running Ollama with a supported GPU on native Windows or
+Linux. Windows 11 with a supported NVIDIA GPU and WSL 2 with working NVIDIA CUDA acceleration
+are practical options. [Ollama GPU support](https://docs.ollama.com/gpu) ·
+[NVIDIA CUDA on WSL](https://docs.nvidia.com/cuda/wsl-user-guide/index.html).
+
+GQLSleuth runs the scan and Ollama runs inference. GQLSleuth connects to `127.0.0.1:11434` from
+its own environment. A separate trusted GPU host can run Ollama if the deployment provides a
+local forward at that address.
+
+Check processor placement while the model is loaded.
+
+```bash
+ollama ps
+```
+
+The `PROCESSOR` column shows whether the model is loaded on CPU, GPU, or both.
+[Ollama local FAQ](https://docs.ollama.com/faq#how-can-i-tell-if-my-model-was-loaded-onto-the-gpu).
+
 ## Capability reference
 
 Examples use fake values and assume the named operation exists in the target's retained schema.
