@@ -112,7 +112,7 @@ def test_full_pipeline_single_consent_exact_headers_reports_and_active_gate(
     assert result.output.count("CROSS-ORIGIN REDIRECT") == 1
     if mode == "active":
         assert result.output.index("CROSS-ORIGIN REDIRECT") < result.output.index(
-            "PRE-ACTIVE CONTEXT"
+            "GRAPHQL OVERVIEW"
         )
     for path in tmp_path.iterdir():
         text = path.read_text(encoding="utf-8")
@@ -216,7 +216,7 @@ def test_terminal_status_pauses_and_notice_has_only_origins(redirected_cli, monk
     assert result.exit_code == 0, result.exception
     assert not statuses[0]._live.is_started
     text = plain_cli_output(stream.getvalue())
-    notice = text.split("CROSS-ORIGIN REDIRECT", 1)[1].split("GQLSLEUTH ASSESSMENT", 1)[0]
+    notice = text.split("CROSS-ORIGIN REDIRECT", 1)[1].split("Target:", 1)[0]
     assert SECRET not in text
     assert "/graphql" not in notice
     assert "credentials" in notice and "variables" in notice

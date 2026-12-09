@@ -50,7 +50,12 @@ def probe_response(evidence: MultiplicityEvidence) -> ResponsePresentation:
 
 
 def render_probe_previews(
-    console: Console, candidates: tuple[tuple[int, MultiplicityProbePreview], ...], *, title: str
+    console: Console,
+    candidates: tuple[tuple[int, MultiplicityProbePreview], ...],
+    *,
+    title: str,
+    show_requests: bool = True,
+    verbose: bool = True,
 ) -> None:
     _section(console, title)
     groups: dict[str, list[tuple[int, MultiplicityProbePreview]]] = {}
@@ -67,16 +72,19 @@ def render_probe_previews(
             console.print(
                 Text("Operation: query " + candidate.base.operation_name, style="gql.metadata")
             )
-            console.print(
-                "Aliases requested: 3"
-                if candidate.probe_type is MultiplicityProbeType.ALIAS_MULTIPLICITY
-                else "Batch entries: 2 identical Query/variables request objects."
-            )
-            _document(console, candidate.query)
-            console.print(
-                "Variables: " + json.dumps(candidate.base.variables, sort_keys=True), markup=False
-            )
-    console.print(MULTIPLICITY_NOTICE, markup=False, style="gql.secondary")
+            if show_requests:
+                console.print(
+                    "Aliases requested: 3"
+                    if candidate.probe_type is MultiplicityProbeType.ALIAS_MULTIPLICITY
+                    else "Batch entries: 2 identical Query/variables request objects."
+                )
+                _document(console, candidate.query)
+                console.print(
+                    "Variables: " + json.dumps(candidate.base.variables, sort_keys=True),
+                    markup=False,
+                )
+    if verbose:
+        console.print(MULTIPLICITY_NOTICE, markup=False, style="gql.secondary")
 
 
 def render_multiplicity(

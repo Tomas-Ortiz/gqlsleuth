@@ -360,7 +360,7 @@ def test_duplicate_names_keep_schema_scope(prepared):
     assert filtered.operation_interpretations[decisions[0].index].operation == other.operation
 
 
-def test_verbose_diagnostics_are_bounded_content_free_and_not_canonical(prepared):
+def test_legacy_verbose_diagnostics_are_bounded_content_free_and_not_canonical(prepared):
     scan, context = prepared
     before = deepcopy(scan)
     payload = response(
@@ -395,6 +395,10 @@ def test_verbose_diagnostics_are_bounded_content_free_and_not_canonical(prepared
     )
     assert len(calls) == result.attempt_count == 1
     assert result.status is AIAnalysisStatus.SUCCESS and scan == before
+    legacy, codes, decisions = enforce_interpretation_grounding(result.interpretation, context)
+    result = replace(
+        result, interpretation=legacy, quality_warnings=codes, withheld_fields=decisions
+    )
     rows = withholding_diagnostic_rows(result)
     assert len(rows) == 4 and "REJECTED_CANARY" not in str(result)
     operation_row = next(row for row in rows if row[0].startswith("operation_interpretations"))
@@ -467,12 +471,12 @@ def test_prompt_remains_bounded_and_distinguishes_controls(prepared):
 def test_prompt_and_field_roles_use_actual_operation_facts(prepared):
     _, context = prepared
     prompt = " ".join(build_system_prompt(context).split())
-    assert "Start each interpretation with a supplied structural fact or outcome" in prompt
+    assert "the exact operation's supplied structural fact or outcome" in prompt
     assert "declared inputs, return type, or matched review facts" in prompt
     assert "Distinguish root lists from nested fields" in prompt
     schema = build_response_schema(context)
     fields = schema["$defs"]["AIOperationInterpretation"]
-    assert set(fields["required"]) == {"operation", "interpretation", "manual_follow_up"}
+    assert set(fields["required"]) == {"operation"}
     interpretation = fields["properties"]["interpretation"]
     follow_up = fields["properties"]["manual_follow_up"]
     assert interpretation["maxLength"] == 300 and follow_up["maxLength"] == 220

@@ -30,7 +30,12 @@ def depth_response(evidence: QueryDepthEvidence) -> ResponsePresentation:
 
 
 def render_depth_previews(
-    console: Console, candidates: tuple[tuple[int, QueryDepthProbePreview], ...], *, title: str
+    console: Console,
+    candidates: tuple[tuple[int, QueryDepthProbePreview], ...],
+    *,
+    title: str,
+    show_requests: bool = True,
+    verbose: bool = True,
 ) -> None:
     _section(console, title)
     for position, (index, candidate) in enumerate(candidates):
@@ -47,15 +52,17 @@ def render_depth_previews(
                 status_text(candidate.baseline_status.value.upper()),
             )
         )
-        console.print(
-            f"Probe depth: {candidate.probe_depth}; composite list edges: {candidate.list_edges}"
-        )
-        console.print("Recursive path: " + " -> ".join(candidate.recursive_path), markup=False)
-        _document(console, candidate.query)
-        console.print(
-            "Variables: " + json.dumps(candidate.base.variables, sort_keys=True), markup=False
-        )
-    console.print(DEPTH_NOTICE, markup=False, style="gql.secondary")
+        console.print(f"Probe depth: {candidate.probe_depth}")
+        if verbose:
+            console.print(f"Composite list edges: {candidate.list_edges}")
+            console.print("Recursive path: " + " -> ".join(candidate.recursive_path), markup=False)
+        if show_requests:
+            _document(console, candidate.query)
+            console.print(
+                "Variables: " + json.dumps(candidate.base.variables, sort_keys=True), markup=False
+            )
+    if verbose:
+        console.print(DEPTH_NOTICE, markup=False, style="gql.secondary")
 
 
 def render_query_depth(

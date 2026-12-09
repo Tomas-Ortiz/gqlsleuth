@@ -71,7 +71,7 @@ for inspection. The source archive includes this checklist, the changelog and re
 `.github/workflows/release.yml` runs only when a GitHub Release is **published**. Ordinary pushes,
 pull requests and tag pushes alone do not publish packages. Publishing the GitHub Release is an
 explicit publication action; do it only after approval and passing Ubuntu/Windows CI on the exact
-release commit. The release tag must be `v` followed by `[project].version` (for example, `v1.1.0`).
+release commit. The release tag must be `v` followed by `[project].version` (for example, `v1.1.1`).
 
 Create the GitHub environment **`pypi`** and configure its approval/protection rules before use.
 Configure the PyPI Trusted Publisher with these exact values:

@@ -87,7 +87,7 @@ def local_only(event: str, args: tuple[object, ...]) -> None:
 
 
 def validate_fixture_reply(text: str, context: AIContext) -> AIInterpretation:
-    """Validate the complete contract without printing or retaining rejected prose."""
+    """Validate response structure and reference association."""
     return validate_interpretation(text, context)
 
 
@@ -96,34 +96,35 @@ def main() -> None:
     scan = fixture_scan()
     before = deepcopy(scan)
     transport = LocalInferenceTransport()
-    # Normal acceptance retains only safe rejection codes, never rejected model prose.
     result = interpret_completed_scan(scan, client=OllamaClient(transport=transport))
     assert scan == before and scan.evidence == before.evidence
-    print(
-        "Deterministic scan/Evidence unchanged; target requests mocked; ten-attempt guard active."
-    )
+    print(f"Deterministic scan and evidence unchanged. Mocked target. AI limit: {MAX_AI_ATTEMPTS}.")
     print(f"Ollama acceptance: {result.status.value}; inference requests: {transport.calls}")
     print(f"Validation failures: {result.validation_failures}")
-    print(f"Advisory quality warnings: {result.quality_warnings}")
     print(json.dumps([asdict(attempt) for attempt in result.attempts], indent=2))
     assert transport.calls == result.attempt_count
+    if result.status is AIAnalysisStatus.UNSTRUCTURED:
+        assert 1 <= transport.calls <= MAX_AI_ATTEMPTS and result.unstructured_text
+        print(AI_NOTICE)
+        print("Unstructured AI response")
+        print(json.dumps(result.unstructured_text, ensure_ascii=True))
+        return
     if result.status is not AIAnalysisStatus.SUCCESS:
         print(f"Controlled diagnostic: {result.error_code}")
         raise SystemExit(1)
     assert 1 <= transport.calls <= MAX_AI_ATTEMPTS and result.interpretation is not None
     supplied = {operation.operation for operation in result.references.operations}
     returned = [item.operation for item in result.interpretation.operation_interpretations]
-    assert set(returned) == supplied and len(returned) == len(supplied)
+    assert set(returned).issubset(supplied) and len(returned) == len(set(returned))
     print(
         f"Operation coverage: {len(returned)}/{len(supplied)}; omitted from context: "
         f"{result.context_metadata.operations_omitted}"
     )
-    print("Typed interpretation and supplied references validated; no raw output retained.")
+    print("Structured interpretation and supplied references parsed.")
     summary = result.interpretation.summary_interpretation.text
     print(
         f"Summary: {len(summary)} characters; structural ceiling: {MAX_AI_SUMMARY_CHARACTERS}; "
-        "hard structural checks passed; unsupported/incomplete prose fields are withheld; "
-        "deterministic scan unchanged."
+        "advisory text preserved."
     )
     print(AI_NOTICE)
     # This explicitly invoked fixture uses no target data; permit complete prose inspection.

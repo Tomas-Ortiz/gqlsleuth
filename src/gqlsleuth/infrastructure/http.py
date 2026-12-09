@@ -1,6 +1,8 @@
 """Central synchronous HTTPX adapter with conservative transport limits."""
 
 import re
+import socket
+import ssl
 from dataclasses import dataclass, field
 from time import perf_counter
 from types import TracebackType
@@ -201,6 +203,49 @@ class HttpResponse(BaseModel):
     redirect_count: int = Field(ge=0)
 
 
+def _transport_diagnostic(error: httpx.RequestError) -> str:
+    """Use typed causes and fixed labels. Exception messages can contain credentials."""
+    cause: BaseException | None = error
+    visited: set[int] = set()
+    while cause is not None and id(cause) not in visited:
+        visited.add(id(cause))
+        if isinstance(cause, ssl.SSLCertVerificationError):
+            verification_code = getattr(cause, "verify_code", None)
+            if verification_code in {62, 64}:
+                return "TLS certificate hostname or IP address mismatch."
+            if isinstance(verification_code, int):
+                return (
+                    f"TLS certificate verification failed (verification code {verification_code})."
+                )
+            return "TLS certificate verification failed."
+        if isinstance(cause, ssl.SSLError):
+            return "TLS handshake or protocol failure."
+        if isinstance(cause, socket.gaierror):
+            return "DNS resolution failed."
+        if isinstance(cause, ConnectionRefusedError):
+            return "Connection refused."
+        if isinstance(cause, ConnectionResetError):
+            return "Connection reset."
+        cause = cause.__cause__ or cause.__context__
+    if isinstance(error, httpx.ProxyError):
+        if str(error).lstrip().startswith("407 "):
+            return "Proxy reported that authentication is required (407)."
+        return "HTTP proxy connection failed."
+    if isinstance(error, httpx.ConnectTimeout):
+        return "HTTP connection timed out."
+    if isinstance(error, httpx.ReadTimeout):
+        return "HTTP response read timed out."
+    if isinstance(error, httpx.WriteTimeout):
+        return "HTTP request write timed out."
+    if isinstance(error, httpx.PoolTimeout):
+        return "HTTP connection pool timed out."
+    if isinstance(error, httpx.TimeoutException):
+        return "HTTP request timed out."
+    if isinstance(error, httpx.RemoteProtocolError):
+        return "Remote HTTP protocol error or unexpected connection closure."
+    return f"HTTP transport request failed ({type(error).__name__})."
+
+
 class HttpClient:
     """Reusable synchronous target HTTP client shared by application workflows."""
 
@@ -278,13 +323,13 @@ class HttpClient:
         except httpx.InvalidURL:
             raise HttpTransportError("HTTP transport request failed: invalid URL.") from None
         except httpx.TimeoutException as error:
-            raise HttpTimeoutError("HTTP request timed out.") from error
+            raise HttpTimeoutError(_transport_diagnostic(error)) from error
         except httpx.ProxyError as error:
-            raise HttpProxyError("HTTP proxy request failed.") from error
+            raise HttpProxyError(_transport_diagnostic(error)) from error
         except httpx.TooManyRedirects as error:
             raise HttpRedirectError("HTTP request exceeded the redirect limit.") from error
         except httpx.RequestError as error:
-            raise HttpTransportError("HTTP transport request failed.") from error
+            raise HttpTransportError(_transport_diagnostic(error)) from error
 
     def close(self) -> None:
         """Close the underlying connection pool."""

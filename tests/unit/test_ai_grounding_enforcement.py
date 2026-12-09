@@ -1,4 +1,4 @@
-"""Offline shared-result enforcement: no renderer can revive withheld model assertions."""
+"""Legacy grounding rules and advisory output through the active application path."""
 
 import json
 import re
@@ -115,7 +115,7 @@ def test_hypotheses_and_schema_descriptions_unchanged(prepared, text):
 
 
 @pytest.mark.parametrize("section", ["summary", "operation", "follow_up", "insight", "limitation"])
-def test_mocked_application_all_renderers_never_retain_rejected_prose(prepared, section):
+def test_application_renderers_retain_advisory_prose(prepared, section):
     scan, context = prepared
     before = deepcopy(scan)
     text = "This mutation lacks ownership validation. REJECTED_TEXT_CANARY."
@@ -157,8 +157,8 @@ def test_mocked_application_all_renderers_never_retain_rejected_prose(prepared, 
     assert result.status is AIAnalysisStatus.SUCCESS
     assert len(calls) == result.attempt_count == 1
     assert result.validation_failures == ()
-    assert "unsupported_control_claim" in result.quality_warnings
-    assert "REJECTED_TEXT_CANARY" not in str(result)
+    assert result.quality_warnings == () and result.withheld_fields is None
+    assert text in str(result)
     assert scan == before and scan.evidence == before.evidence
     for verbose in (False, True):
         stream = StringIO()
@@ -167,22 +167,20 @@ def test_mocked_application_all_renderers_never_retain_rejected_prose(prepared, 
             result,
             verbose=verbose,
         )
-        assert "REJECTED_TEXT_CANARY" not in stream.getvalue()
         if verbose or section == "summary":
-            assert "Withheld — unsupported by supplied facts" in " ".join(stream.getvalue().split())
+            assert "REJECTED_TEXT_CANARY" in stream.getvalue()
+        assert "AI WITHHOLDING DIAGNOSTICS" not in stream.getvalue()
+        assert "Withheld —" not in stream.getvalue()
     report = build_report(scan, ai_interpretation=result)
     for format in ReportFormat:
         rendered = render_report(report, format)
-        assert "REJECTED_TEXT_CANARY" not in rendered
+        assert "REJECTED" in rendered
         normalized = re.sub(r"\\([\W_])", lambda match: match[1], rendered)
-        marker = (
-            WITHHELD_PROSE
-            if format is ReportFormat.JSON
-            else "Withheld — unsupported by supplied facts"
-        )
-        assert marker in normalized
+        assert text in normalized
+        assert WITHHELD_PROSE not in normalized
+        assert "Withheld —" not in normalized
         if format is not ReportFormat.JSON:
-            assert normalized.rfind("Safety Notice") > normalized.find(marker)
+            assert normalized.rfind("Safety Notice") > normalized.find("AI-Assisted Interpretation")
     canonical = json.loads(render_report(report, ReportFormat.JSON))
     assert (
         canonical["report_schema_version"]

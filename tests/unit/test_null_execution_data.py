@@ -139,7 +139,8 @@ def test_query_and_mutation_classifications_and_human_qualification_are_separate
         )
         text = " ".join(output.getvalue().split())
         assert ("classified SUCCESS contained top-level" in text) is qualified
-        assert "does not establish meaningful application data or business success" in text
+        if verbose:
+            assert "does not establish meaningful application data or business success" in text
         if verbose:
             assert (NULL_DATA_NOTICE in text) is qualified
     for format in (ReportFormat.MARKDOWN, ReportFormat.HTML):

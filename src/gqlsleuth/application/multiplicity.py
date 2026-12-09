@@ -22,6 +22,7 @@ from gqlsleuth.domain.multiplicity import (
     MultiplicityProbeType,
     MultiplicityValidationResult,
 )
+from gqlsleuth.domain.schema import SchemaTypeKind
 from gqlsleuth.graphql.multiplicity import classify_probe_response, prepare_probe
 from gqlsleuth.infrastructure.http import HttpClient, HttpClientSettings, HttpRequest
 
@@ -39,7 +40,7 @@ class MultiplicityPreviewResult:
 
 
 def prepare_multiplicity(safe: SafeExecutionScanResult) -> MultiplicityPreviewResult:
-    """One representative per endpoint: successful attempts first, then retained Query order."""
+    """Choose a retained attempt per endpoint, preferring simpler eligible shapes."""
     preview = MultiplicityPreviewResult(safe, (), ())
     if preview.mode is not ScanMode.ACTIVE:
         return preview
@@ -49,9 +50,23 @@ def prepare_multiplicity(safe: SafeExecutionScanResult) -> MultiplicityPreviewRe
     for parsed in schemas:
         chosen = None
         if parsed.schema is not None:
-            artifacts = [
-                item for item in safe.query_generation.queries if item.endpoint == parsed.endpoint
-            ]
+            simple_types = {
+                item.name
+                for item in parsed.schema.types
+                if item.kind in {SchemaTypeKind.SCALAR, SchemaTypeKind.ENUM}
+            }
+            artifacts = sorted(
+                (
+                    item
+                    for item in safe.query_generation.queries
+                    if item.endpoint == parsed.endpoint
+                ),
+                key=lambda item: (
+                    item.operation.return_type.is_list,
+                    item.operation.return_type.named_type not in simple_types,
+                    len(item.variables),
+                ),
+            )
             for success_only in (True, False):
                 for artifact in artifacts:
                     attempt = next(

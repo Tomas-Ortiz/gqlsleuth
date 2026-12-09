@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from gqlsleuth.domain.analysis import (
     OPERATION_KIND_RANK,
     PRIORITY_RANK,
+    InterestPriority,
     OperationAnalysis,
     OperationCategory,
     OperationKind,
@@ -104,12 +105,7 @@ def _analyze_field(
     kind: OperationKind,
     rules: RuleSet,
 ) -> OperationAnalysis:
-    surfaces = _build_surfaces(schema, field)
-    matches = tuple(
-        match
-        for rule in rules.rules
-        if (match := _match_rule(rule, surfaces, contextual_interest=True)) is not None
-    )
+    matches = _field_matches(schema, field, rules)
     score = sum(match.weight for match in matches)
     scoring_matches = tuple(match for match in matches if match.weight > 0)
     if scoring_matches:
@@ -134,6 +130,31 @@ def _analyze_field(
         matched_rules=matches,
         reasons=tuple(match.reason for match in matches),
     )
+
+
+def _field_matches(
+    schema: ParsedSchema, field: SchemaField, rules: RuleSet
+) -> tuple[RuleMatch, ...]:
+    surfaces = _build_surfaces(schema, field)
+    return tuple(
+        match
+        for rule in rules.rules
+        if (match := _match_rule(rule, surfaces, contextual_interest=True)) is not None
+    )
+
+
+def subscription_interests(
+    schema: ParsedSchema, rules: RuleSet
+) -> tuple[tuple[str, InterestPriority, int], ...]:
+    """Score known Subscription fields for display without adding scan candidates."""
+    root = schema.type_named(schema.subscription_root) if schema.subscription_root else None
+    if root is None:
+        return ()
+    scored = (
+        (field.name, sum(m.weight for m in _field_matches(schema, field, rules)))
+        for field in root.fields
+    )
+    return tuple((name, rules.thresholds.priority_for(score), score) for name, score in scored)
 
 
 def _build_surfaces(schema: ParsedSchema, field: SchemaField) -> tuple[_AnalysisSurface, ...]:
@@ -280,7 +301,7 @@ def _match_rule(
 def _contributes_interest(
     category: OperationCategory, keyword_tokens: frozenset[str], location: str
 ) -> bool:
-    """Discount two ambiguous root-priority signals without changing capability matching."""
+    """Discount ambiguous priority signals without changing capability matching."""
     if category is OperationCategory.INTERNAL_FUNCTIONALITY and keyword_tokens == {"hidden"}:
         return False
     description = location == "operation.description" or location.partition(".")[0].endswith(
@@ -288,4 +309,6 @@ def _contributes_interest(
     )
     if category is OperationCategory.SEARCH and description:
         return not keyword_tokens.issubset({"filter", "search", "find", "query", "lookup"})
+    if category is OperationCategory.BILLING_AND_PAYMENTS and location.startswith("return_"):
+        return not keyword_tokens.issubset({"transaction", "card"})
     return True

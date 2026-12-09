@@ -73,7 +73,9 @@ def test_pre_active_context_precedes_previews_and_every_prompt(active_cli, monke
     def check_context(function):
         def checked(*args, **kwargs):
             text = plain_cli_output(stream.getvalue(), normalize_whitespace=True)
-            assert "PRE-ACTIVE CONTEXT" in text
+            assert "GRAPHQL OVERVIEW" in text and "DISCOVERED OPERATIONS" in text
+            if not prompt_calls:
+                assert "Variables:" not in text and "mutation (" not in text
             assert "Target: https://example.com/graphql" in text
             assert "Mode: ACTIVE" in text
             assert "GraphQL endpoint: https://example.com/graphql" in text
@@ -95,36 +97,32 @@ def test_pre_active_context_precedes_previews_and_every_prompt(active_cli, monke
     assert prompt_calls and "Select Mutations" in prompt_calls[0]
     assert len(active_cli[0]) == 1
     text = plain_cli_output(stream.getvalue())
-    assert text.count("PRE-ACTIVE CONTEXT") == 1
+    assert text.count("GRAPHQL OVERVIEW") == text.count("DISCOVERED OPERATIONS") == 1
     assert (
-        text.index("PRE-ACTIVE CONTEXT")
-        < text.index("ACTIVE MUTATION CANDIDATES")
+        text.index("GRAPHQL OVERVIEW")
+        < text.index("DISCOVERED OPERATIONS")
+        < text.index("ACTIVE VALIDATION")
         < text.index("ACTIVE QUERY-SHAPE CANDIDATES")
-        < text.index("GQLSLEUTH ASSESSMENT")
+        < text.index("SECURITY ASSESSMENT")
     )
-    context = text.split("PRE-ACTIVE CONTEXT", 1)[1].split("ACTIVE MUTATION CANDIDATES", 1)[0]
-    assert "Mutations, Query-Shape" in context
+    context = text.split("DISCOVERED OPERATIONS", 1)[1].split("ACTIVE VALIDATION", 1)[0]
+    assert "deleteUser" in context and "Variables:" not in context
     assert "FINDINGS" not in context and "SECURITY VALIDATION" not in context
 
 
-def test_empty_selection_displays_previews_and_executes_none(active_cli):
+def test_empty_selection_displays_inventory_and_executes_none(active_cli):
     result = _invoke("\n")
     assert result.exit_code == 0
     output = " ".join(result.stdout.split())
     assert "ACTIVE mode" in output
-    assert "ACTIVE MUTATION CANDIDATES" in output
-    assert "BLOCKED SAFETY deleteUser" in output
-    assert "Destructive action token(s): delete" in output
-    assert "mutation ($id: ID!)" in output
-    assert 'Variables: {"id": "1"}' in output
+    assert "DISCOVERED OPERATIONS" in output
+    assert "deleteUser" in output and "BLOCKED_SAFETY" in output
+    assert "mutation ($id: ID!)" not in output and "Variables:" not in output
     assert "Execute these" not in output
     assert "MUTATION EXECUTION" not in output
     assert active_cli[0] == []
     assert active_cli[1][0].selected_indices == ()
-    preview_output = result.stdout.split("ACTIVE MUTATION CANDIDATES:")[1].split(
-        "Select Mutations"
-    )[0]
-    assert preview_output.count("Endpoint: https://example.com/graphql") == 1
+    assert result.stdout.count("GraphQL endpoint: https://example.com/graphql") == 1
 
 
 def test_selected_batch_is_rendered_then_confirmed_exactly_once(active_cli, phase_ten_scan):
@@ -174,7 +172,7 @@ def test_default_exact_selected_mutation_batch_at_confirmation(active_cli, conse
     assert len(requests) == len(active_cli[0]) == 2
     positions = []
     for request in requests:
-        assert_request_preview(selection.output, request.json_body)
+        assert request.json_body["query"] not in selection.output
         assert_request_preview(selected, request.json_body)
         positions.append(selected.index(request.json_body["query"]))
     assert positions == sorted(positions)
@@ -259,7 +257,7 @@ def test_failed_generation_index_is_rejected_without_confirmation(
     )
     result = _invoke("1\n\n")
     assert result.exit_code == 0
-    assert "GENERATION FAILED broken" in result.stdout
+    assert "broken" in result.stdout and "GENERATION_FAILED" in result.stdout
     assert "Blocked or failed Mutation candidates cannot be selected" in result.stdout
     assert "Execute these" not in result.stdout
     assert active_cli[0] == []

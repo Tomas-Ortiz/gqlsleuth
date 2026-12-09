@@ -17,9 +17,8 @@ _CORRECTIONS = dict.fromkeys(
 )
 _CORRECTIONS.update(
     {
-        "incomplete_operation_interpretation_set": (
-            "Provide exactly one interpretation for every supplied operation reference. "
-            "Do not omit, duplicate, or invent operations."
+        "duplicate_operation_reference": (
+            "Use each selected operation reference at most once. Omit redundant interpretations."
         ),
         "insufficient_insight_references": (
             "Each global insight needs two or three distinct supplied references. "
@@ -27,8 +26,8 @@ _CORRECTIONS.update(
         ),
         "output_token_limit_reached": (
             "The previous response reached the output generation limit. Regenerate the complete "
-            "response more concisely. Preserve exactly one interpretation per supplied operation "
-            "and finish all required fields well before their hard ceilings."
+            "response more concisely. Omit optional commentary and finish all required fields "
+            "well before their hard ceilings."
         ),
     }
 )

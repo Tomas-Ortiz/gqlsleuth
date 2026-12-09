@@ -128,7 +128,7 @@ def test_active_selected_confirmation_and_http_behavior_are_unchanged(report_cli
     confirmation = result.stdout.split("Execute these 1 selected Mutations?", 1)[1]
     assert ": y\n\nACTIVE QUERY-SHAPE CANDIDATES\n" in confirmation
     assert confirmation.index("ACTIVE QUERY-SHAPE CANDIDATES") < confirmation.index(
-        "GQLSLEUTH ASSESSMENT"
+        "SECURITY ASSESSMENT"
     )
     assert "\nMUTATION EXECUTION\n" in confirmation
     assert report_cli[1] == before + before

@@ -3,7 +3,7 @@
 from dataclasses import replace
 
 import pytest
-from graphql import parse
+from graphql import build_schema, parse, validate
 from graphql.language.ast import OperationDefinitionNode, OperationType
 
 from gqlsleuth.application.active_execution import prepare_active_mutations
@@ -13,6 +13,28 @@ from gqlsleuth.domain.exceptions import QueryGenerationError
 from gqlsleuth.domain.models import ScanMode
 from gqlsleuth.graphql.active_execution import assess_mutation, destructive_tokens
 from gqlsleuth.graphql.query_generation import generate_mutation, generate_query
+
+
+@pytest.mark.parametrize("declared", ["(username: String, password: String)", ""])
+def test_login_does_not_invent_or_populate_optional_arguments(phase_ten_scan, declared):
+    sdl = (
+        f"type Query {{ health: Boolean }} type Mutation {{ login{declared}: String "
+        "recordNote(text: String!, label: String): String }"
+    )
+    safe, _ = phase_ten_scan(sdl)
+    artifacts = {
+        item.generated_mutation.operation_name: item.generated_mutation
+        for item in prepare_active_mutations(safe).candidates
+    }
+    assert artifacts["login"].variables == {}
+    assert (
+        "login" in artifacts["login"].query_text and "username" not in artifacts["login"].query_text
+    )
+    assert artifacts["recordNote"].variables == {"text": "test"}
+    assert "$text: String!" in artifacts["recordNote"].query_text
+    assert all(
+        not validate(build_schema(sdl), parse(item.query_text)) for item in artifacts.values()
+    )
 
 
 def test_generation_reuses_complete_phase_eight_input_and_selection_semantics(phase_ten_scan):

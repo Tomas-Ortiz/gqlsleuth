@@ -86,7 +86,7 @@ def test_all_supported_capabilities_read_named_semantic_fields(whole):
     assert whole == before
 
 
-@pytest.mark.parametrize("invalid_count", [0, 1, 4])
+@pytest.mark.parametrize("invalid_count", [0, 1, 2, 4])
 def test_exact_request_privacy_bounded_inferences_no_scanner_actions(
     whole, monkeypatch, invalid_count
 ):
@@ -123,10 +123,9 @@ def test_exact_request_privacy_bounded_inferences_no_scanner_actions(
                 "done": True,
                 "message": {
                     "role": "assistant",
+                    "thinking": "REJECTED_MODEL_CANARY",
                     "content": (
-                        "REJECTED_MODEL_CANARY"
-                        if len(requests) <= invalid_count
-                        else json.dumps(answer(context))
+                        "" if len(requests) <= invalid_count else json.dumps(answer(context))
                     ),
                 },
             },
@@ -135,7 +134,14 @@ def test_exact_request_privacy_bounded_inferences_no_scanner_actions(
     result = interpret_completed_scan(
         whole, client=OllamaClient(transport=httpx.MockTransport(respond))
     )
-    assert result.status is AIAnalysisStatus.SUCCESS and len(requests) == invalid_count + 1
+    assert len(requests) == result.attempt_count == min(invalid_count + 1, 3)
+    assert result.validation_failures == ("invalid_response",) * min(invalid_count, 3)
+    if invalid_count >= 3:
+        assert result.status is AIAnalysisStatus.INVALID_RESPONSE
+        assert result.interpretation is None
+    else:
+        assert result.status is AIAnalysisStatus.SUCCESS
+        assert result.interpretation is not None
     assert whole == before and whole.evidence == before.evidence
     assert context.metadata.deterministic_findings == 6
     assert context.metadata.policy_violations == 9
@@ -173,13 +179,10 @@ def test_oversized_findings_take_capacity_before_candidates_and_operations(whole
         "unknown_control",
         "unknown_cross",
         "duplicate_cross",
-        "one_cross",
-        "missing_ref",
         "extra",
         "oversized",
         "not_a_control",
         "duplicate_review",
-        "empty_summary_refs",
         "long_limitation",
         "unknown_limitation",
     ],
@@ -202,10 +205,6 @@ def test_invalid_security_reference_or_structure_rejects_entire_answer(whole, ch
         insight["references"] = reference_items(security_facts=[refs[0], "SF99999"])
     elif change == "duplicate_cross":
         insight["references"] = reference_items(security_facts=[refs[0], refs[0]])
-    elif change == "one_cross":
-        insight["references"] = reference_items(security_facts=[refs[0]])
-    elif change == "missing_ref":
-        del insight["references"]
     elif change == "extra":
         payload["finding"] = "Invented vulnerability"
     elif change == "not_a_control":
@@ -220,8 +219,6 @@ def test_invalid_security_reference_or_structure_rejects_entire_answer(whole, ch
         }
     elif change == "duplicate_review":
         payload["operation_interpretations"].append(payload["operation_interpretations"][0])
-    elif change == "empty_summary_refs":
-        payload["summary_interpretation"]["references"] = reference_items(security_facts=[])
     elif change in {"long_limitation", "unknown_limitation"}:
         payload["limitations"] = [
             {

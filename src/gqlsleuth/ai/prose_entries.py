@@ -32,7 +32,8 @@ def prose_entries(
     yield summary.text, summary.operations, summary.security_facts
     for operation in interpretation.operation_interpretations:
         yield operation.interpretation, (operation.operation,), ()
-        yield operation.manual_follow_up, (operation.operation,), ()
+        if operation.manual_follow_up:
+            yield operation.manual_follow_up, (operation.operation,), ()
     for insight in interpretation.review_insights:
         yield insight.interpretation, insight.operations, insight.security_facts
         yield insight.manual_follow_up, insight.operations, insight.security_facts

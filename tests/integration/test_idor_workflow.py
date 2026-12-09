@@ -138,9 +138,9 @@ def test_cli_consent_reports_isolated_named_path(
     input_text = consent + "\n" if named else "\n\n" + consent + "\n"
     result = CliRunner().invoke(cli.app, options, input=input_text)
     assert result.exit_code == 0, (result.exception, result.output)
-    assert result.output.count("PRE-ACTIVE CONTEXT") == 1
+    assert result.output.count("GRAPHQL OVERVIEW") == 1
     if interactive:
-        assert result.output.index("PRE-ACTIVE CONTEXT") < result.output.index(
+        assert result.output.index("GRAPHQL OVERVIEW") < result.output.index(
             "Execute IDOR / BOLA detection?"
         )
     probes = [

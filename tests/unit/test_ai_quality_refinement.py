@@ -90,7 +90,7 @@ def test_advisory_effects_survive_production_path_without_retries(
     )
     item["interpretation"] = text
     result = interpret_mock(scan, context, payload, monkeypatch)
-    assert result.quality_warnings == result.withheld_fields == ()
+    assert result.quality_warnings == () and result.withheld_fields is None
     retained = next(
         i
         for i in result.interpretation.operation_interpretations
@@ -204,7 +204,7 @@ def test_each_real_prose_field_checked_once_with_no_global_recheck(prepared, mon
 
 @pytest.mark.parametrize("extra_follow_up", [False, True])
 @pytest.mark.parametrize("timeout", [600, 1200])
-def test_twelve_operation_accounting_and_all_output_surfaces(
+def test_legacy_twelve_operation_accounting_and_all_output_surfaces(
     phase_ten_scan, monkeypatch, extra_follow_up, timeout
 ):
     scan, _ = phase_ten_scan(
@@ -226,6 +226,10 @@ def test_twelve_operation_accounting_and_all_output_surfaces(
         }
     ]
     result = interpret_mock(scan, context, payload, monkeypatch, timeout=timeout)
+    legacy, codes, decisions = enforce_interpretation_grounding(result.interpretation, context)
+    result = replace(
+        result, interpretation=legacy, quality_warnings=codes, withheld_fields=decisions
+    )
     assert result.quality_warnings == ("unsupported_review_conclusion",)
     assert len(result.withheld_fields) == 8 + extra_follow_up
     lines = quality_summary_lines(result)
@@ -258,7 +262,7 @@ def test_twelve_operation_accounting_and_all_output_surfaces(
             normalized = " ".join(stream.getvalue().split())
             assert "REJECTED_2B_CANARY" not in normalized
             for line in quality_summary_lines(result, compact=not verbose):
-                assert line in normalized
+                assert (line in normalized) is verbose
     report = build_report(scan, ai_interpretation=result)
     canonical = json.loads(render_report(report, ReportFormat.JSON))
     ai_json = canonical["ai_interpretation"]
@@ -283,7 +287,7 @@ def test_twelve_operation_accounting_and_all_output_surfaces(
 def test_prompt_and_schema_guide_grounded_concise_roles_without_budget_change(prepared):
     _, context = prepared
     prompt = build_system_prompt(context)
-    assert "Start each interpretation with a supplied structural fact" in prompt
+    assert "Start each interpretation with the exact operation's supplied structural fact" in prompt
     assert "propose a plausible security hypothesis" in prompt
     assert "Avoid repeating a generic checklist" in prompt
     schema = build_response_schema(context)
@@ -320,7 +324,9 @@ def test_scoped_confirmed_finding_survives_without_generalization(prepared):
     assert warnings == ("unsupported_review_conclusion",) and len(withheld) == 1
 
 
-def test_quality_categories_fields_and_affected_operations_are_distinct(prepared, monkeypatch):
+def test_legacy_quality_categories_fields_and_affected_operations_are_distinct(
+    prepared, monkeypatch
+):
     scan, context = prepared
     payload = security_answer_fields(context)
     bad = "The target appears secure. The operation allows unauthorized modifications."
@@ -328,6 +334,10 @@ def test_quality_categories_fields_and_affected_operations_are_distinct(prepared
     payload["limitations"] = [{"references": [], "text": bad}]
     payload["operation_interpretations"][0]["manual_follow_up"] = bad
     result = interpret_mock(scan, context, payload, monkeypatch)
+    legacy, codes, decisions = enforce_interpretation_grounding(result.interpretation, context)
+    result = replace(
+        result, interpretation=legacy, quality_warnings=codes, withheld_fields=decisions
+    )
     assert result.quality_warnings == (
         "unsupported_security_assurance",
         "unsupported_review_conclusion",
@@ -340,7 +350,7 @@ def test_quality_categories_fields_and_affected_operations_are_distinct(prepared
     assert "1 operation follow-up; 1 summary; 0 cross-operation; 1 limitation" in lines[2]
 
 
-def test_mixed_claim_field_withheld_while_independent_guidance_remains(prepared, monkeypatch):
+def test_mixed_claim_and_independent_guidance_are_both_retained(prepared, monkeypatch):
     scan, context = prepared
     payload = security_answer_fields(context)
     item = payload["operation_interpretations"][0]
@@ -349,9 +359,11 @@ def test_mixed_claim_field_withheld_while_independent_guidance_remains(prepared,
     )
     item["manual_follow_up"] = "Review whether permitted field changes are enforced."
     result = interpret_mock(scan, context, payload, monkeypatch)
-    assert result.interpretation.operation_interpretations[0].interpretation == WITHHELD_PROSE
+    assert (
+        result.interpretation.operation_interpretations[0].interpretation == item["interpretation"]
+    )
     assert (
         result.interpretation.operation_interpretations[0].manual_follow_up
         == item["manual_follow_up"]
     )
-    assert len(result.withheld_fields) == 1
+    assert result.withheld_fields is None

@@ -316,7 +316,7 @@ def test_grounding_covers_all_prose_and_follow_up(completed, section):
     assert "unsupported_outcome_inference" in warnings
 
 
-def test_grounding_failure_is_nonfatal_after_bounded_regeneration(completed):
+def test_unsupported_outcome_inference_remains_visible(completed):
     before = deepcopy(completed)
     context = build_ai_context(completed)
     payload = answer(context)
@@ -346,7 +346,11 @@ def test_grounding_failure_is_nonfatal_after_bounded_regeneration(completed):
         completed, client=OllamaClient(transport=httpx.MockTransport(respond))
     )
     assert result.status is AIAnalysisStatus.SUCCESS
-    assert "unsupported_outcome_inference" in result.quality_warnings
+    assert result.quality_warnings == ()
+    assert (
+        result.interpretation.operation_interpretations[0].interpretation
+        == "GRAPHQL_ERROR proves authorization enforcement."
+    )
     assert result.validation_failures == () and result.interpretation is not None
     assert len(requests) == 1 and completed == before and completed.evidence == before.evidence
 

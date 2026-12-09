@@ -185,18 +185,13 @@ def test_withheld_display_is_short_and_siblings_and_json_unchanged(prepared, fie
         withheld_fields=(AIWithheldField("operation_interpretations", 0, field),),
     )
     snapshot = deepcopy(result)
-    expected = (
-        "Withheld — incomplete model text"
-        if marker == INCOMPLETE_PROSE
-        else "Withheld — unsupported by supplied facts"
-    )
     sibling = "manual_follow_up" if field == "interpretation" else "interpretation"
     text = " ".join(capture_ai(result).split())
-    assert expected in text and getattr(original, sibling) in text
+    assert "Withheld —" not in text and getattr(original, sibling) in text
     report = build_report(scan, ai_interpretation=result)
     for format in (ReportFormat.MARKDOWN, ReportFormat.HTML):
         text = human_text(render_report(report, format))
-        assert expected in text and marker not in text
+        assert "Withheld —" not in text and marker not in text
         assert getattr(original, sibling) in text
     canonical = json.loads(render_report(report, ReportFormat.JSON))
     assert (
@@ -278,8 +273,8 @@ def test_unavailable_and_not_requested_have_no_empty_ai_sections(prepared, statu
     for verbose in (False, True):
         text = capture_ai(result, verbose=verbose)
         assert status.value in text
-        assert "OPERATION ANALYSIS" not in text and "INTERPRETIVE SUMMARY" not in text
-        assert "Deterministic scan completed normally" in " ".join(text.split())
+        assert "OPERATION INTERPRETATIONS" not in text and "INTERPRETIVE SUMMARY" not in text
+        assert "Local interpretation unavailable." in " ".join(text.split())
     section = ai_section(result)
     assert not any(child.title == "Operation Analysis" for child in section.children)
     assert "AI-Assisted Interpretation" not in render_report(
@@ -301,10 +296,10 @@ def test_default_preserves_detail_policy_and_adds_visible_truncation(prepared):
     )
     text = " ".join(capture_ai(result, verbose=False).split())
     assert "Model: qwen3:8b" in text and "AI status: SUCCESS" in text
-    assert "AI context truncated: 20 operations and 2 security facts omitted" in text
-    assert "Manual follow-up:" in text
-    assert "additional AI entries available with --verbose or a report" in text
-    assert "OPERATION ANALYSIS" not in text and "AI GENERATION METADATA" not in text
+    assert "AI context truncated" not in text and "References:" not in text
+    assert "Advisory AI interpretation" in text
+    assert "AI GENERATION METADATA" in capture_ai(result, verbose=True)
+    assert "OPERATION INTERPRETATIONS" not in text and "AI GENERATION METADATA" not in text
 
 
 @pytest.mark.parametrize("counts", [(13, 19), (6, 0)])
@@ -376,10 +371,10 @@ def test_findings_policy_results_and_review_remain_separate(phase_ten_scan):
     stream = StringIO()
     render_completed_assessment(Console(file=stream, width=80, theme=CONSOLE_THEME), scan)
     output = " ".join(stream.getvalue().split())
-    assert output.index("FINDINGS") < output.index("CAPABILITY RESULTS")
+    assert output.index("FINDINGS") < output.index("VALIDATION OUTCOMES")
     assert "Kind" in output and "Review focus" in output
     assert "VIOLATION" in output and "REVIEW" in output
-    assert "Review interest is not vulnerability severity" in output
+    assert "DISCOVERED OPERATIONS" in output
     assert report == snapshot
 
 
@@ -452,7 +447,7 @@ def test_theme_preserves_multiple_endpoint_attribution(prepared):
         interpretation=result.interpretation.model_copy(update={"review_insights": (theme,)}),
     )
     block = dict(interpretation_sections(result))["Cross-Operation Review Themes"][0]
-    assert f"Query: {original.name} (endpoint_1)" in block.title
-    assert f"Query: {original.name} (endpoint_2)" in block.title
+    assert f"Query: {original.name} (Endpoint 1)" in block.title
+    assert f"Query: {original.name} (Endpoint 2)" in block.title
     assert block.references == tuple(op.operation for op in operations)
     assert block.paragraphs == (theme.interpretation, "Manual follow-up: " + theme.manual_follow_up)

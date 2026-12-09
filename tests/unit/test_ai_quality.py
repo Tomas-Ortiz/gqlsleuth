@@ -1,4 +1,4 @@
-"""Grounding concerns withhold prose without another inference; other flags stay advisory."""
+"""Advisory text bypasses legacy grounding, while report compatibility is retained."""
 
 import html
 import json
@@ -20,7 +20,6 @@ from gqlsleuth.ai.prompt import (
     collect_interpretation_quality_warnings,
     validate_interpretation,
 )
-from gqlsleuth.ai.quality import INCOMPLETE_PROSE, WITHHELD_PROSE
 from gqlsleuth.ai.regeneration import corrective_instruction
 from gqlsleuth.ai.sections import QUALITY_WARNING_DESCRIPTIONS, quality_warning_description
 from gqlsleuth.application.ai_assistance import interpret_completed_scan
@@ -49,16 +48,14 @@ def run_response(scan, payload, monkeypatch, *, invalid_first=False):
     def respond(request):
         assert str(request.url) == "http://127.0.0.1:11434/api/chat"
         calls.append(json.loads(request.content))
-        content = (
-            "not JSON REJECTED_CANARY" if invalid_first and len(calls) == 1 else json.dumps(payload)
-        )
+        content = "" if invalid_first and len(calls) == 1 else json.dumps(payload)
         return httpx.Response(
             200,
             json={
                 "model": "qwen3:8b",
                 "done": True,
                 "done_reason": "stop",
-                "message": {"role": "assistant", "content": content},
+                "message": {"role": "assistant", "content": content, "thinking": "REJECTED_CANARY"},
             },
         )
 
@@ -94,17 +91,10 @@ def test_each_quality_family_is_success_without_retry(prepared, monkeypatch, fie
     assert result.status is AIAnalysisStatus.SUCCESS
     assert result.attempt_count == len(calls) == 1
     assert result.validation_failures == () and result.error_code is None
-    assert code in result.quality_warnings
-    if code.startswith("incomplete_"):
-        assert INCOMPLETE_PROSE in result.interpretation.model_dump_json()
-        assert text not in result.interpretation.model_dump_json()
-    else:
-        assert text not in result.interpretation.model_dump_json()
-        assert WITHHELD_PROSE in result.interpretation.model_dump_json()
+    assert result.quality_warnings == () and result.withheld_fields is None
+    assert text in result.interpretation.model_dump_json()
     assert corrective_instruction(code, 2) is None
     assert corrective_instruction(("invalid_json", code), 2) is None
-    assert set(result.quality_warnings) <= QUALITY_WARNING_CODES
-    assert text not in str(result.quality_warnings)
 
 
 def test_hard_failure_then_advisory_success_keeps_metadata_separate(prepared, monkeypatch):
@@ -113,9 +103,11 @@ def test_hard_failure_then_advisory_success_keeps_metadata_separate(prepared, mo
     result, calls = run_response(scan, payload, monkeypatch, invalid_first=True)
     assert result.status is AIAnalysisStatus.SUCCESS
     assert result.attempt_count == len(calls) == 2
-    assert result.validation_failures == ("invalid_json",)
-    assert result.quality_warnings == ("unsupported_security_assurance",)
-    assert calls[1]["messages"][0]["content"].endswith(corrective_instruction("invalid_json", 2))
+    assert result.validation_failures == ("invalid_response",)
+    assert result.quality_warnings == ()
+    assert calls[1]["messages"][0]["content"].endswith(
+        corrective_instruction("invalid_response", 2)
+    )
     assert all(code not in calls[1]["messages"][0]["content"] for code in QUALITY_WARNING_CODES)
 
 
@@ -138,8 +130,8 @@ def test_independent_warnings_stable_deduplicated_and_content_free(prepared, mon
     assert collect_interpretation_quality_warnings(typed, context) == expected
     assert collect_interpretation_quality_warnings(typed, context) == expected
     result, calls = run_response(scan, payload, monkeypatch)
-    assert result.quality_warnings == expected and len(calls) == 1
-    assert all(re.fullmatch("[a-z_]+", code) for code in result.quality_warnings)
+    assert result.quality_warnings == () and len(calls) == 1
+    assert result.interpretation == typed
 
 
 @pytest.mark.parametrize("verbose", [False, True])
@@ -158,22 +150,19 @@ def test_notice_precedes_any_generated_console_prose(prepared, monkeypatch, verb
     notice = (
         AI_NOTICE
         if verbose
-        else (
-            "AI-generated interpretation is advisory and requires manual validation; "
-            "it is not a Finding or vulnerability confirmation."
-        )
+        else ("Advisory AI interpretation. Verify against deterministic evidence.")
     )
     assert output.count(notice) == 1
-    assert (
-        output.index(notice)
-        < output.index("INTERPRETIVE SUMMARY")
-        < output.index("Withheld — unsupported by supplied facts")
-    )
-    assert "1 warning category" in output
-    assert "AI quality checks flagged" not in output
-    # Static field codes are opt-in verbose diagnostics, never compact prose.
-    assert ("unsupported_security_assurance" in "".join(output.split())) is verbose
-    assert (quality_warning_description("unsupported_security_assurance") in output) is verbose
+    if verbose:
+        assert output.index(notice) < output.index("OPERATION INTERPRETATIONS")
+        assert output.index(notice) < output.index("INTERPRETIVE SUMMARY")
+        assert "Withheld" not in output
+    else:
+        assert output.index("AI-ASSISTED SUMMARY") < output.index(notice)
+        assert "References:" not in output
+    assert "The target appears secure." in output
+    assert "warning category" not in output
+    assert "unsupported_security_assurance" not in output
     assert len(calls) == 1
 
 
@@ -186,28 +175,20 @@ def test_reports_warn_before_prose_and_serialize_advisory_separately(prepared, m
     canonical = json.loads(render_report(report, ReportFormat.JSON))
     assert canonical["report_schema_version"] == 2
     assert canonical["ai_interpretation"]["ai_contract_version"] == 2
-    assert canonical["ai_interpretation"]["quality_warnings"] == ["unsupported_security_assurance"]
+    assert canonical["ai_interpretation"]["quality_warnings"] == []
     assert canonical["ai_interpretation"]["validation_failures"] == []
     for format in (ReportFormat.MARKDOWN, ReportFormat.HTML):
         rendered = render_report(report, format)
         normalized = re.sub(r"\\([\W_])", lambda match: match[1], html.unescape(rendered))
         assert normalized.index(AI_NOTICE) < normalized.index("Interpretive Summary")
-        assert normalized.index(AI_NOTICE) < normalized.index(
-            "Withheld — unsupported by supplied facts"
-        )
-        assert "Heuristic quality flags, not deterministic Findings" in normalized
-        assert normalized.index("AI-Assisted Interpretation") < normalized.index(
-            quality_warning_description("unsupported_security_assurance")
-        )
+        assert text in normalized
+        assert "AI Quality Summary" not in normalized
         assert "unsupported_security_assurance" not in normalized
         assert rendered.count("Safety Notice") == 1
-        assert normalized.rfind("Safety Notice") > normalized.index(
-            "Withheld — unsupported by supplied facts"
-        )
         assert "\x1b" not in rendered
         if format is ReportFormat.HTML:
             assert "<script>fake</script>" not in rendered
-            assert "&lt;script&gt;fake&lt;/script&gt;" not in rendered
+            assert "&lt;script&gt;fake&lt;/script&gt;" in rendered
     assert len(calls) == 1
 
 
@@ -224,7 +205,9 @@ def test_no_quality_flags_is_still_only_structural_success(prepared, monkeypatch
 def test_console_quality_count_grammar(prepared, monkeypatch, count, verbose):
     scan, _, payload = prepared
     result, calls = run_response(scan, payload, monkeypatch)
-    result = replace(result, quality_warnings=tuple(QUALITY_WARNING_DESCRIPTIONS)[:count])
+    result = replace(
+        result, quality_warnings=tuple(QUALITY_WARNING_DESCRIPTIONS)[:count], withheld_fields=()
+    )
     stream = StringIO()
     render_ai(
         Console(file=stream, width=120, color_system=None, theme=CONSOLE_THEME),
@@ -232,7 +215,7 @@ def test_console_quality_count_grammar(prepared, monkeypatch, count, verbose):
         verbose=verbose,
     )
     output = " ".join(stream.getvalue().split())
-    if count:
+    if count and verbose:
         noun = "category" if count == 1 else "categories"
         assert output.count(f"{count} warning {noun}") == 1
     else:

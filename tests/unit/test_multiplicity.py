@@ -26,6 +26,21 @@ def preview(phase_ten_scan):
     return prepare_multiplicity(phase_ten_scan(SDL)[0])
 
 
+@pytest.mark.parametrize("include_health", [False, True])
+def test_debug_and_administrative_queries_are_ineligible(phase_ten_scan, include_health):
+    scalar = " health: Boolean" if include_health else ""
+    scan, _ = phase_ten_scan(
+        "type Query { systemDebug: String adminAudit: String login(password: String): String"
+        + scalar
+        + " }"
+    )
+    preview = prepare_multiplicity(scan)
+    if include_health:
+        assert {candidate.base.operation_name for candidate in preview.candidates} == {"health"}
+    else:
+        assert not preview.candidates and preview.limitations
+
+
 def test_ast_only_changes_top_level_aliases_and_preserves_bounds(preview):
     alias, batch = preview.candidates
     base = parse(alias.base.query_text).definitions[0]

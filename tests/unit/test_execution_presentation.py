@@ -13,13 +13,16 @@ import httpx
 import pytest
 from rich.console import Console
 from rich.style import Style
+from rich.syntax import Syntax
 from rich.table import Table
+from rich.text import Text
 
 from fixtures.ai_response import reference_items, security_answer_fields, set_operations
 from gqlsleuth.ai.context import build_ai_context, serialize_context
 from gqlsleuth.ai.models import AIAnalysisStatus, AIInterpretationResult, AIReferenceProjection
 from gqlsleuth.ai.prompt import execution_summary, validate_interpretation
 from gqlsleuth.application.active_execution import (
+    ActiveExecutionScanResult,
     execute_selected_mutations,
     prepare_active_mutations,
 )
@@ -33,10 +36,16 @@ from gqlsleuth.presentation.console import (
     render_active_execution,
     render_ai,
     render_mutations,
+    render_saved_query_response,
     render_scan,
 )
 from gqlsleuth.presentation.priorities import PRIORITY_STYLES, priority_label, style_priority_terms
-from gqlsleuth.presentation.responses import MAX_HUMAN_RESPONSE_BODY_BYTES, present_response_body
+from gqlsleuth.presentation.responses import (
+    MAX_COMPACT_MUTATION_RESPONSE_BYTES,
+    MAX_HUMAN_RESPONSE_BODY_BYTES,
+    TRUNCATION_NOTICE,
+    present_response_body,
+)
 from gqlsleuth.reporting.builder import build_report
 from gqlsleuth.reporting.models import ReportFormat
 from gqlsleuth.reporting.presentation import human_sections, technical_sections
@@ -53,6 +62,7 @@ type Auth { accessToken: String }
 type User { id: ID! email: String password: String }
 """
 LARGE_BODY = b'{"data":"' + b"BODY_PREFIX" * 7000 + b'UNSHOWN_TAIL"}'
+NESTED_RESPONSE = {"count": 42, "ok": True, "value": None}
 
 
 @pytest.fixture
@@ -76,7 +86,10 @@ def execution_views(phase_ten_scan, monkeypatch):
                 200, json={"data": None, "errors": [{"message": "OBSERVED_ERROR"}]}
             )
         marker = "MUTATION_BODY" if query.startswith("mutation") else "QUERY_BODY"
-        return httpx.Response(200, json={"data": {"value": marker}})
+        return httpx.Response(
+            200,
+            json={"data": {"value": marker, "nested": NESTED_RESPONSE}},
+        )
 
     with HttpClient(transport=httpx.MockTransport(handler)) as client:
         safe = execute_generated_queries(safe.query_generation, client=client)
@@ -101,6 +114,21 @@ def execution_views(phase_ten_scan, monkeypatch):
 def capture(renderer, *args, width=100, **kwargs):
     stream = StringIO()
     console = Console(file=stream, width=width, theme=CONSOLE_THEME, color_system=None)
+    renderer(console, *args, **kwargs)
+    return stream.getvalue()
+
+
+def terminal_capture(renderer, *args, width=110, redirected=False, **kwargs):
+    stream = StringIO()
+    console = Console(
+        file=stream,
+        width=width,
+        height=25,
+        theme=CONSOLE_THEME,
+        color_system="auto" if redirected else "truecolor",
+        force_terminal=not redirected,
+        legacy_windows=False,
+    )
     renderer(console, *args, **kwargs)
     return stream.getvalue()
 
@@ -283,12 +311,133 @@ def test_query_response_console_is_verbose_only_and_mutations_show_actual_respon
     assert verbose.count("\nRESPONSE\n") == 6
     assert "readAndBurn - " not in verbose
     output = capture(render_active_execution, active)
-    assert "2 executed; 1 SUCCESS; 1 GRAPHQL_ERROR." in output
+    assert "2 executed, 1 SUCCESS, 1 GRAPHQL_ERROR" in output
     assert "MUTATION_BODY" in output and "OBSERVED_ERROR" in output
-    assert output.count("\nRESPONSE\n") == 2
+    assert output.count("\nResponse:\n") == 2
     assert "deleteUser" not in output
     for repeated in ("identified", "generated", "blocked for safety", "selected", "confirmed"):
         assert repeated not in output
+
+
+def test_blocked_mutations_are_counted_once_per_endpoint(phase_ten_scan):
+    safe, _ = phase_ten_scan("type Query { health: String } type Mutation { deleteNote: String }")
+    analysis = safe.query_generation.operation_analysis
+    (first,) = analysis.endpoints
+    url = "https://second.example/graphql"
+    second = replace(
+        first, endpoint=url, operations=tuple(replace(op, endpoint=url) for op in first.operations)
+    )
+    preview = prepare_active_mutations(safe)
+    (blocked,) = preview.candidates
+    artifact = blocked.generated_mutation
+    blocked_second = replace(
+        blocked,
+        generated_mutation=replace(artifact, operation=replace(artifact.operation, endpoint=url)),
+    )
+    stale = replace(
+        blocked,
+        generated_mutation=replace(
+            artifact,
+            operation=replace(artifact.operation, endpoint="https://unrelated.example/graphql"),
+        ),
+    )
+    safe = replace(
+        safe,
+        query_generation=replace(
+            safe.query_generation,
+            operation_analysis=replace(analysis, endpoints=(first, first, second)),
+        ),
+    )
+    preview = replace(
+        preview, safe_execution=safe, candidates=(blocked, blocked, blocked_second, stale)
+    )
+    active = ActiveExecutionScanResult(preview, (), False, (), ())
+    for result in (safe, active):
+        output = capture(render_completed_assessment, result, include_intro=False)
+        assert "BLOCKED_SAFETY 2 (Mutation)" in " ".join(output.split())
+        assert "MUTATION EXECUTION" not in output
+
+
+@pytest.mark.parametrize("width", [30, 110])
+def test_retained_json_matches_verbose_syntax_highlighting(execution_views, monkeypatch, width):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    safe, active = execution_views
+    verbose_queries = terminal_capture(render_scan, safe, verbose=True, width=width)
+    technical_queries = terminal_capture(
+        render_completed_assessment, safe, verbose=True, width=width
+    )
+    mutations = [
+        terminal_capture(render_active_execution, active, verbose=verbose, width=width)
+        for verbose in (False, True)
+    ]
+
+    def verbose_syntax(body):
+        formatted = present_response_body(body).text
+        expected = terminal_capture(
+            Console.print, Syntax(formatted, "json", word_wrap=True), width=width
+        )
+        assert "\x1b[" in expected
+        assert max(map(len, Text.from_ansi(expected).plain.splitlines())) <= width
+        return expected
+
+    for query in safe.executions:
+        if query.operation_name in {"ok", "problem"}:
+            expected = verbose_syntax(query.response.body)
+            inspected = terminal_capture(
+                render_saved_query_response, "Q1", query, show_endpoint=False, width=width
+            )
+            assert expected in inspected and expected in verbose_queries
+            if query.operation_name == "problem":
+                assert expected in technical_queries
+    for mutation in active.executions:
+        if mutation.attempted:
+            expected = verbose_syntax(mutation.response.body)
+            assert all(expected in output for output in mutations)
+
+
+@pytest.mark.parametrize("redirected", [False, True], ids=["no-color", "redirected"])
+def test_retained_json_keeps_plain_indentation_without_color(
+    execution_views, monkeypatch, redirected
+):
+    if redirected:
+        monkeypatch.delenv("NO_COLOR", raising=False)
+    else:
+        monkeypatch.setenv("NO_COLOR", "1")
+    safe, active = execution_views
+    query = next(item for item in safe.executions if item.operation_name == "ok")
+    output = terminal_capture(
+        render_saved_query_response, "Q1", query, show_endpoint=False, redirected=redirected
+    )
+    assert output.endswith(present_response_body(query.response.body).text + "\n")
+    for verbose in (False, True):
+        output = terminal_capture(
+            render_active_execution, active, verbose=verbose, redirected=redirected
+        )
+        for mutation in active.executions:
+            if mutation.attempted:
+                assert present_response_body(mutation.response.body).text + "\n" in output
+        if redirected:
+            assert "\x1b[" not in output
+
+
+def test_compact_response_bodies_keep_the_four_kib_limit(execution_views):
+    safe, active = execution_views
+    query = next(item for item in safe.executions if item.operation_name == "oversized")
+    output = capture(render_saved_query_response, "Q1", query, show_endpoint=False)
+    index, mutation = next((i, item) for i, item in enumerate(active.executions) if item.attempted)
+    executions = list(active.executions)
+    executions[index] = replace(mutation, response=query.response)
+    mutation_output = capture(
+        render_active_execution, replace(active, executions=tuple(executions))
+    )
+    expected = LARGE_BODY[:MAX_COMPACT_MUTATION_RESPONSE_BYTES].decode()
+    beginning = expected[:32]
+    for rendered in (output, mutation_output):
+        assert TRUNCATION_NOTICE in " ".join(rendered.split())
+        _, separator, body = rendered.partition("Response:\n" + beginning)
+        assert separator
+        assert beginning + "".join(body.split("\n\n", 1)[0].splitlines()) == expected
+        assert "UNSHOWN_TAIL" not in rendered
 
 
 @pytest.mark.parametrize("format", [ReportFormat.MARKDOWN, ReportFormat.HTML])
@@ -349,7 +498,7 @@ def test_unexecuted_batch_has_no_response_and_decline_is_concise(execution_views
         confirmed=False,
     )
     output = capture(render_active_execution, active)
-    assert "0 executed." in output and "RESPONSE" not in output
+    assert "0 executed" in output and "RESPONSE" not in output
     assert ("Batch confirmation declined" in output) is selected
     for section in technical_sections(build_report(active)):
         if section.title == "Active Mutation Analysis":
@@ -399,7 +548,7 @@ def test_ai_tables_preserve_stored_prose_and_validated_facts(execution_views, ai
     assert "AI-ASSISTED INTERPRETATION" in output
     assert "AI-generated interpretation" in output
     assert "EXECUTION SUMMARY" in output and "Review Focus" not in output
-    assert "OPERATION ANALYSIS" in output
+    assert "OPERATION INTERPRETATIONS" in output
     assert "Operation Explanations" not in output and "Manual Review Suggestions" not in output
     assert "LIMITATIONS" in output
     assert "HIGH" in output and "CRITICAL" in output
@@ -424,6 +573,32 @@ def test_ai_tables_preserve_stored_prose_and_validated_facts(execution_views, ai
         references = [segment for segment in segments if "endpoint_1" in segment.text]
         assert len(references) >= len(context.operations)
         assert all(segment.style.color.name == "cyan" for segment in references)
+
+
+def test_compact_ai_titles_match_verbose_operation_styles(ai_view, monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    operations = tuple(
+        next(item for item in ai_view.references.operations if item.kind.value == kind)
+        for kind in ("query", "mutation")
+    )
+    observations = tuple(
+        item.model_copy(update={"interpretation": f"Retained prose for {op.kind.value}."})
+        for op in operations
+        for item in ai_view.interpretation.operation_interpretations
+        if item.operation == op.operation
+    )
+    ai_view = replace(
+        ai_view,
+        interpretation=ai_view.interpretation.model_copy(
+            update={"operation_interpretations": observations}
+        ),
+    )
+    outputs = [terminal_capture(render_ai, ai_view, verbose=verbose) for verbose in (False, True)]
+    for operation in operations:
+        label = f"{operation.kind.value.title()}: {operation.name}"
+        expected = terminal_capture(Console.print, Text(label, style="gql.operation"))
+        assert "\x1b[" in expected
+        assert all(expected in output for output in outputs)
 
 
 def assert_separated(output, label):
@@ -473,7 +648,7 @@ def test_rendered_titles_and_tables_use_structural_styles(execution_views, ai_vi
         "AI-ASSISTED INTERPRETATION",
         "EXECUTION SUMMARY (VALIDATED FACTS)",
         "INTERPRETIVE SUMMARY",
-        "OPERATION ANALYSIS",
+        "OPERATION INTERPRETATIONS",
         "LIMITATIONS",
         "AI GENERATION METADATA",
     ]
@@ -496,13 +671,13 @@ def test_structural_console_spacing(execution_views, ai_view, width):
     output = capture(render_ai, ai_view, width=width, verbose=True)
     for title in (
         "EXECUTION SUMMARY",
-        "OPERATION ANALYSIS",
+        "OPERATION INTERPRETATIONS",
         "LIMITATIONS",
     ):
         assert_separated(output, title)
     assert "Model: qwen3:8b\nAI status: SUCCESS" in output
     assert "AI status: SUCCESS\n\nEXECUTION SUMMARY" in output
-    assert "OPERATION ANALYSIS\n" in output
+    assert "OPERATION INTERPRETATIONS\n" in output
     assert output.index("LIMITATIONS") < output.index("AI GENERATION METADATA")
     assert_separated(output, "AI GENERATION METADATA")
     for rendered in (compact, output):
@@ -532,9 +707,14 @@ def test_structural_console_spacing(execution_views, ai_view, width):
                     if renderer is render_active_execution
                     else item.operation_name
                 )
-                assert_separated(output, f"{name} - ")
+                if renderer is render_active_execution:
+                    assert f"] {name}" in output
+                else:
+                    assert_separated(output, f"{name} - ")
         marker = "MUTATION_BODY" if renderer is render_active_execution else "QUERY_BODY"
-        assert '{\n  "data": {\n    "value": "' + marker + '"\n  }\n}' in output
+        assert (
+            json.dumps({"data": {"nested": NESTED_RESPONSE, "value": marker}}, indent=2) in output
+        )
 
 
 @pytest.mark.parametrize("with_ai", [False, True])

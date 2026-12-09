@@ -308,15 +308,15 @@ def test_scan_command_runs_safe_execution_workflow() -> None:
 
     assert result.exit_code == 0
     assert "GQLSleuth" in output
-    assert "GraphQL endpoints 1 confirmed / probable" in output
-    assert "Introspection ENABLED: 1" in output
+    assert "GraphQL endpoint: https://example.com/graphql" in output
+    assert "Introspection ENABLED" in output
     assert "Queries 2 Mutations 1 Subscriptions 0" in output
     assert "PRIORITIZED REVIEW" in output and "resetPassword" in output
-    assert "HIGH review interest" in output
+    assert "HIGH" in output
     assert "query { exportUsers }" not in output
-    assert "Deterministic test terminology" in output
+    assert "Deterministic test terminology" not in output
     assert "QUERY EXECUTION SUCCESS 1" in output
-    assert "not vulnerability severity" in output
+    assert "DISCOVERED OPERATIONS" in output
     assert target in output
     assert "Mode: SAFE" in output
 
@@ -360,7 +360,7 @@ def test_scan_accepts_explicit_safe_mode() -> None:
 
     assert result.exit_code == 0
     assert "Mode: SAFE" in output
-    assert "not vulnerability severity" in output
+    assert "DISCOVERED OPERATIONS" in output
 
 
 def test_scan_accepts_active_and_retains_safe_query_execution_before_previews() -> None:
@@ -370,8 +370,8 @@ def test_scan_accepts_active_and_retains_safe_query_execution_before_previews() 
     assert result.exit_code == 0
     assert "Mode: ACTIVE" in output
     assert "QUERY EXECUTION SUCCESS 1" in output
-    assert "ACTIVE MUTATION CANDIDATES:" in output
-    assert "not vulnerability severity" in output
+    assert output.index("DISCOVERED OPERATIONS") < output.index("ACTIVE VALIDATION")
+    assert "DISCOVERED OPERATIONS" in output
 
 
 def test_scan_reports_invalid_target_without_a_traceback() -> None:

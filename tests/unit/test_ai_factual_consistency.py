@@ -334,7 +334,7 @@ def test_mocked_application_preserves_reports_and_one_inference(factual, monkeyp
     assert result.status is AIAnalysisStatus.SUCCESS
     assert result.attempt_count == len(requests) == 1
     assert result.validation_failures == ()
-    assert len(result.withheld_fields) == 1
+    assert result.withheld_fields is None
     assert requests[0]["messages"][1]["content"] == serialize_context(context)
     assert requests[0]["options"]["num_predict"] == 2048
     for width in (45, 120):
@@ -344,16 +344,12 @@ def test_mocked_application_preserves_reports_and_one_inference(factual, monkeyp
             result,
             verbose=True,
         )
-        assert "returns a list of Country" not in stream.getvalue()
+        assert "returns a list of Country" in " ".join(stream.getvalue().split())
     for format in ReportFormat:
         rendered = render_report(build_report(scan, ai_interpretation=result), format)
-        assert text not in rendered
-        marker = (
-            WITHHELD_PROSE
-            if format is ReportFormat.JSON
-            else "Withheld — unsupported by supplied facts"
-        )
-        assert marker in html.unescape(rendered).replace("\\.", ".")
+        assert text in html.unescape(rendered).replace("\\.", ".")
+        assert WITHHELD_PROSE not in rendered
+        assert "Withheld —" not in rendered
         if format is ReportFormat.JSON:
             assert json.loads(rendered)["report_schema_version"] == result.ai_contract_version == 2
             assert "schema_structure" not in rendered
@@ -365,9 +361,9 @@ def test_prompt_guidance_preserves_hard_reference_and_coverage_gates(factual):
     prompt = build_system_prompt(context)
     assert "operations[].operation" in prompt and "security_facts[].security_fact_ref" in prompt
     assert "cite only supplied IDs" in prompt
-    assert "Analyze EVERY supplied operation exactly once" in prompt
+    assert "Choose up to three supplied operations" in prompt
     assert "identifier lookup alone does not establish user ownership" in prompt
-    assert MAX_AI_ATTEMPTS == 10
+    assert MAX_AI_ATTEMPTS == 3
     bad = security_answer_fields(context)
     bad["summary_interpretation"]["references"] = reference_items([], ["SF999"])
     with pytest.raises(AIValidationError) as failure:
@@ -375,9 +371,8 @@ def test_prompt_guidance_preserves_hard_reference_and_coverage_gates(factual):
     assert failure.value.code == "invalid_security_references"
     bad = security_answer_fields(context)
     bad["operation_interpretations"].pop()
-    with pytest.raises(AIValidationError) as failure:
-        validate_interpretation(json.dumps(bad), context)
-    assert failure.value.code == "incomplete_operation_interpretation_set"
+    partial = validate_interpretation(json.dumps(bad), context)
+    assert len(partial.operation_interpretations) == len(context.operations) - 1
 
 
 @pytest.mark.parametrize("return_type,valid", [("Language", True), ("Country", False)])

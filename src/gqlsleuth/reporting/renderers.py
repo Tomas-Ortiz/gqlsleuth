@@ -84,7 +84,10 @@ def _json_value(value: object) -> JsonValue:
         return {
             name: _json_value(getattr(value, name))
             for name in type(value).model_fields
-            if not (isinstance(value, AIOperation) and name == "schema_structure")
+            if not (
+                isinstance(value, AIOperation)
+                and name in {"schema_structure", "response_observation"}
+            )
         }
     if is_dataclass(value) and not isinstance(value, type):
         return {
@@ -93,6 +96,11 @@ def _json_value(value: object) -> JsonValue:
             if not (isinstance(value, EndpointReport) and field.name == "recovery")
             if not (isinstance(value, ReportContext) and field.name == "ai_endpoint_urls")
             if not (isinstance(value, AIInterpretationResult) and field.name == "withheld_fields")
+            if not (
+                isinstance(value, AIInterpretationResult)
+                and field.name == "unstructured_text"
+                and value.unstructured_text is None
+            )
             if not (
                 isinstance(value, (ReportContext, DifferentialReportContext))
                 and field.name

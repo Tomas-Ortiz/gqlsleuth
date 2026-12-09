@@ -6,6 +6,7 @@ import sys
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Annotated, NoReturn
 
@@ -46,7 +47,11 @@ from gqlsleuth.application.mutation_authorization import MutationAuthorizationSe
 from gqlsleuth.application.object_authorization import run_object_authorization_scan
 from gqlsleuth.application.query_depth import execute_query_depth, prepare_query_depth
 from gqlsleuth.application.reporting import generate_reports
-from gqlsleuth.application.safe_execution import SafeExecutionScanResult, run_safe_execution_scan
+from gqlsleuth.application.safe_execution import (
+    QueryExecutionResult,
+    SafeExecutionScanResult,
+    run_safe_execution_scan,
+)
 from gqlsleuth.application.scan_configuration import (
     map_auth_context_inputs,
     map_scan_inputs,
@@ -104,15 +109,15 @@ from gqlsleuth.presentation.console import (
     ScanActivity,
     activity_status,
     render_active_gate,
-    render_ai,
     render_differential,
     render_error,
     render_mutations,
-    render_pre_active_context,
     render_redirect_notice,
     render_reports,
     render_root_help,
+    render_saved_query_response,
     render_scan_header,
+    render_scan_intro,
     render_state_warning,
 )
 from gqlsleuth.presentation.federation import render_federation
@@ -777,8 +782,6 @@ def scan(
     except GQLSleuthError as error:
         render_error(error_console, str(error))
         raise typer.Exit(code=2) from None
-    if mode is ScanMode.ACTIVE:
-        render_active_gate(console)
     activity: ScanActivity | None = None
 
     def confirm_redirect(notice: RedirectNotice) -> bool:
@@ -878,27 +881,19 @@ def scan(
     schema_scan = result.query_generation.operation_analysis.schema_scan
     mode = schema_scan.introspection.detection.discovery.mode
     report_result: SafeExecutionScanResult | ActiveExecutionScanResult = result
+    preview = (
+        prepare_active_mutations(result)
+        if mode is ScanMode.ACTIVE and idor_context_label is None
+        else None
+    )
+    operation_ids = render_scan_intro(console, result, preview=preview, verbose=verbose)
+    inspect_queries = (
+        partial(_inspect_query_responses, operation_ids=operation_ids)
+        if _interactive_stdin()
+        else None
+    )
     if mode is ScanMode.ACTIVE:
-        render_pre_active_context(
-            console,
-            result,
-            include_standard_stages=idor_context_label is None,
-            requested_groups=tuple(
-                label
-                for label, enabled in (
-                    ("Authentication & Tokens", auth_security_review),
-                    ("Sequential Object Discovery", idor_discovery),
-                    ("IDOR / BOLA", idor_review),
-                    ("Mutation Authorization", mutation_auth_review),
-                    ("Sensitive Inputs", sensitive_case is not None),
-                    ("File Upload", selected_upload_case is not None),
-                    ("Rate Limiting & Abuse Controls", rate_limit_review),
-                    ("Federation", federation_review),
-                    ("Subscriptions & WebSocket", subscription_review),
-                )
-                if enabled
-            ),
-        )
+        render_active_gate(console)
     if idor_context_label is not None:
         # This exception enters only the IDOR capability, never other named-context ACTIVE stages.
         detection = _run_idor_stage(
@@ -916,11 +911,17 @@ def scan(
             (),
             idor_bola_detection=detection,
         )
-        render_completed_assessment(console, report_result, verbose=verbose)
+        render_completed_assessment(
+            console,
+            report_result,
+            verbose=verbose,
+            include_intro=False,
+            inspect_queries=inspect_queries,
+        )
         _finish_reports(report_result, report_formats, output)
         return
-    if mode is ScanMode.ACTIVE:
-        report_result = _run_active_stage(result, http_settings=http_settings)
+    if preview is not None:
+        report_result = _run_active_stage(preview, http_settings=http_settings)
         multiplicity = _run_multiplicity_stage(result, http_settings=http_settings, verbose=verbose)
         query_depth = _run_depth_stage(result, http_settings=http_settings, verbose=verbose)
         authentication = (
@@ -1031,9 +1032,14 @@ def scan(
                 )
         except (typer.Abort, KeyboardInterrupt):
             _cancel_scan()
-    render_completed_assessment(console, report_result, verbose=verbose, ai_result=ai_result)
-    if ai_result is not None:
-        render_ai(console, ai_result, verbose=verbose, include_operations=False)
+    render_completed_assessment(
+        console,
+        report_result,
+        verbose=verbose,
+        ai_result=ai_result,
+        include_intro=False,
+        inspect_queries=inspect_queries,
+    )
     _finish_reports(report_result, report_formats, output, ai_result)
 
 
@@ -1061,6 +1067,66 @@ def _interactive_stdin() -> bool:
     return sys.stdin is not None and sys.stdin.isatty()
 
 
+def _inspect_query_responses(
+    queries: tuple[QueryExecutionResult, ...],
+    *,
+    operation_ids: dict[tuple[str, str, str], str],
+) -> None:
+    indexed = {operation_ids[item.endpoint, "query", item.operation_name]: item for item in queries}
+    all_query_ids = {
+        identifier for (_, kind, _), identifier in operation_ids.items() if kind == "query"
+    }
+    names: dict[str, list[str]] = {}
+    for (_, kind, name), identifier in operation_ids.items():
+        if kind == "query":
+            names.setdefault(name, []).append(identifier)
+    show_endpoint = len({endpoint for endpoint, _, _ in operation_ids}) > 1
+    while True:
+        try:
+            value = console.input(
+                "Show Query responses (max 5, e.g. Q1,Q3,Q5; Enter to skip): "
+            ).strip()
+        except EOFError:
+            return
+        except KeyboardInterrupt:
+            _cancel_scan()
+        if not value:
+            return
+        tokens = [token.strip() for token in value.split(",")]
+        if len(tokens) > 5:
+            console.print("Select up to 5 Query responses.")
+            continue
+        selected: list[str] = []
+        for token in tokens:
+            identifier = (
+                f"Q{token.lstrip('0')}" if token.isascii() and token.isdecimal() else token.upper()
+            )
+            if identifier in all_query_ids:
+                selected.append(identifier)
+                continue
+            matches = names.get(token, [])
+            if len(matches) > 1:
+                choices = ", ".join(matches)
+                console.print(Text(f"{token} is ambiguous. Use Query ID {choices}."))
+            elif matches:
+                selected.extend(matches)
+            else:
+                console.print("Unknown Query ID or name. Use the ID from Discovered Operations.")
+        if len(selected) != len(tokens):
+            continue
+        if len(selected) != len(set(selected)):
+            console.print("Select each Query only once.")
+            continue
+        for identifier in selected:
+            if identifier in indexed:
+                render_saved_query_response(
+                    console, identifier, indexed[identifier], show_endpoint=show_endpoint
+                )
+            else:
+                console.print(f"{identifier} has no retained Query execution.")
+        return
+
+
 def _cancel_scan() -> NoReturn:
     """End the entire interaction, rather than treating a terminal abort as a skip."""
     console.print("Scan cancelled by user.")
@@ -1074,9 +1140,14 @@ def _run_multiplicity_stage(
     verbose: bool = False,
 ) -> MultiplicityValidationResult:
     preview = prepare_multiplicity(safe)
-    render_probe_previews(
-        console, tuple(enumerate(preview.candidates, 1)), title="Active Query-Shape candidates"
-    )
+    if preview.candidates:
+        render_probe_previews(
+            console,
+            tuple(enumerate(preview.candidates, 1)),
+            title="Active Query-Shape candidates",
+            show_requests=False,
+            verbose=verbose,
+        )
     selected: tuple[int, ...] = ()
     confirmed = False
     if not preview.candidates:
@@ -1113,6 +1184,7 @@ def _run_multiplicity_stage(
                     console,
                     tuple((index, preview.candidates[index - 1]) for index in selected),
                     title="Selected Query-Shape checks",
+                    verbose=verbose,
                 )
                 confirmed = typer.confirm(
                     f"Execute these {len(selected)} selected active Query-Shape checks?",
@@ -1557,12 +1629,8 @@ def _run_mutation_authorization_stage(
 
 
 def _run_active_stage(
-    safe_result: SafeExecutionScanResult, *, http_settings: HttpClientSettings | None = None
+    preview: ActiveMutationPreviewResult, *, http_settings: HttpClientSettings | None = None
 ) -> ActiveExecutionScanResult:
-    preview = prepare_active_mutations(safe_result)
-    render_mutations(
-        console, tuple(enumerate(preview.candidates, start=1)), title="Active Mutation candidates:"
-    )
     selected: tuple[int, ...] = ()
     confirmed = False
     if not preview.candidates:
@@ -1581,6 +1649,7 @@ def _run_active_stage(
                     console,
                     tuple((index, preview.candidates[index - 1]) for index in selected),
                     title="Selected Mutations:",
+                    prefix="M",
                 )
                 render_state_warning(console)
                 confirmed = typer.confirm(
@@ -1601,13 +1670,19 @@ def _run_depth_stage(
     verbose: bool = False,
 ) -> QueryDepthValidationResult:
     preview = prepare_query_depth(safe)
-    render_depth_previews(
-        console, tuple(enumerate(preview.candidates, 1)), title="Active Query-Depth candidates"
-    )
+    if preview.candidates:
+        render_depth_previews(
+            console,
+            tuple(enumerate(preview.candidates, 1)),
+            title="Active Query-Depth candidates",
+            show_requests=False,
+            verbose=verbose,
+        )
     selected: tuple[int, ...] = ()
     confirmed = False
     if not preview.candidates:
-        console.print("No eligible Query-Depth candidates.")
+        if verbose:
+            console.print("No eligible Query-Depth candidates.")
     elif not _interactive_stdin():
         console.print(
             "Interactive selection and confirmation are required; zero Query-Depth checks execute."
@@ -1638,6 +1713,7 @@ def _run_depth_stage(
                     console,
                     tuple((index, preview.candidates[index - 1]) for index in selected),
                     title="Selected Query-Depth check",
+                    verbose=verbose,
                 )
                 confirmed = typer.confirm(
                     "Execute this selected active Query-Depth check?", default=False
@@ -1654,16 +1730,20 @@ def _run_depth_stage(
 def _select_mutations(preview: ActiveMutationPreviewResult) -> tuple[int, ...]:
     while True:
         value = typer.prompt(
-            "Select Mutations to execute (max 5, Enter for none)", default="", show_default=False
+            "Select Mutations to execute (max 5, e.g. M1,M3; Enter for none)",
+            default="",
+            show_default=False,
         ).strip()
         if not value:
             return ()
-        if re.fullmatch(r"[0-9]+(?:\s*,\s*[0-9]+)*", value) is None:
-            console.print("Enter individual comma-separated indices only (for example, 1,3).")
+        if re.fullmatch(r"[Mm]?[0-9]+(?:\s*,\s*[Mm]?[0-9]+)*", value) is None:
+            console.print("Enter individual comma-separated indices only (for example, M1,3).")
             continue
         # Compare normalized decimal strings first to avoid unbounded integer conversion.
         indices = {str(index): index for index in range(1, len(preview.candidates) + 1)}
-        tokens = tuple(token.strip().lstrip("0") or "0" for token in value.split(","))
+        tokens = tuple(
+            token.strip().lower().removeprefix("m").lstrip("0") or "0" for token in value.split(",")
+        )
         if any(token not in indices for token in tokens):
             console.print("Unknown Mutation index; choose only executable candidate indices.")
             continue

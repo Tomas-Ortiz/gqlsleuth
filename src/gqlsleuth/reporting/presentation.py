@@ -570,11 +570,19 @@ def security_review_section(
 
 def ai_section(result: AIInterpretationResult, *, include_operations: bool = True) -> ReportSection:
     """Present an already-produced interpretation without modifying deterministic sections."""
-    from gqlsleuth.ai.sections import interpretation_sections, quality_summary_lines, usage_rows
+    from gqlsleuth.ai.sections import (
+        interpretation_sections,
+        quality_summary_lines,
+        usage_rows,
+        visible_ai_prose,
+    )
 
     entries: list[ReportEntry] = []
     children: list[ReportSection] = []
     interpretation = result.interpretation
+    if result.unstructured_text is not None:
+        text = visible_ai_prose(result, "unstructured", 0, "text", result.unstructured_text)
+        children.append(ReportSection("Unstructured AI response", paragraphs=(text,)))
     if interpretation is not None:
         entries = [
             ReportEntry(

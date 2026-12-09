@@ -41,8 +41,7 @@ def test_invalid_counters_and_unknown_context_are_not_guessed(bad):
     assert "SECRET_CANARY" not in str(asdict(usage))
 
 
-@pytest.mark.parametrize("content", ["{TRUNCATED_CANARY", "valid"])
-def test_length_termination_precedes_content_validation_and_regenerates(phase_ten_scan, content):
+def test_empty_length_termination_regenerates(phase_ten_scan):
     scan = phase_ten_scan()[0]
     context = build_ai_context(scan)
     answer = json.dumps(security_answer_fields(context))
@@ -61,7 +60,7 @@ def test_length_termination_precedes_content_validation_and_regenerates(phase_te
                 "eval_count": 2048 if limited else 713,
                 "message": {
                     "role": "assistant",
-                    "content": answer if content == "valid" or not limited else content,
+                    "content": "" if limited else answer,
                 },
                 "thinking": "PRIVATE_THINKING_CANARY",
             },
@@ -85,7 +84,6 @@ def test_length_termination_precedes_content_validation_and_regenerates(phase_te
     assert result.references.operations == context.operations
     assert result.references.security_facts == context.security_facts
     assert "CANARY" not in str(asdict(result))
-    assert "TRUNCATED_CANARY" not in json.dumps(calls)
     correction = corrective_instruction(("output_token_limit_reached",) * 2, 3)
     assert correction.count("previous response reached") == 1
 

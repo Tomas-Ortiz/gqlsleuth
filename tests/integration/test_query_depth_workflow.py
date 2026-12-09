@@ -161,7 +161,7 @@ def test_independent_cli_selection_and_unchanged_safe_sequence(depth_cli, input,
     assert len(depth_cli[0]) == count == len(depth_cli[1][0].evidence)
     assert depth_cli[2][0] == depth_cli[2][1]
     assert (
-        active.output.index("ACTIVE MUTATION CANDIDATES")
+        active.output.index("DISCOVERED OPERATIONS")
         < active.output.index("ACTIVE QUERY-SHAPE CANDIDATES")
         < active.output.index("ACTIVE QUERY-DEPTH CANDIDATES")
     )
@@ -283,7 +283,7 @@ def test_default_active_exact_previews_precede_selection_consent_and_requests(
                 request.json_body if isinstance(request.json_body, list) else [request.json_body]
             )
             for payload in payloads:
-                assert_request_preview(selection.output, payload)
+                assert payload["query"] not in selection.output
                 assert_request_preview(selected, payload)
         assert "Variables:" in selected
     shape = consent_trace.confirmation("Query-Shape checks?").output.split(
@@ -302,7 +302,7 @@ def test_default_active_exact_previews_precede_selection_consent_and_requests(
         < confirmation_text.index("Execute this selected active Query-Depth check?")
     )
     consent_trace.assert_private(secret, "UX006_COOKIE_SECRET", "UX006_API_KEY_SECRET")
-    final = consent_trace.output.split("GQLSLEUTH ASSESSMENT", 1)[1]
+    final = consent_trace.output.split("SECURITY ASSESSMENT", 1)[1]
     assert "Variables:" not in final and "query (" not in final and "mutation (" not in final
 
 

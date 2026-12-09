@@ -64,8 +64,7 @@ def ai_cli(phase_ten_scan, monkeypatch, tmp_path):
             **security_answer_fields(context),
             "limitations": [],
         }
-        if len(ai_requests) <= behavior.get("invalid_count", 0):
-            payload["extra"] = "REJECTED_CANARY"
+        invalid = len(ai_requests) <= behavior.get("invalid_count", 0)
         return httpx.Response(
             200,
             json={
@@ -73,7 +72,7 @@ def ai_cli(phase_ten_scan, monkeypatch, tmp_path):
                 "done": True,
                 "message": {
                     "role": "assistant",
-                    "content": json.dumps(payload),
+                    "content": "" if invalid else json.dumps(payload),
                     "thinking": "HIDDEN_REASONING_CANARY",
                 },
             },
@@ -98,7 +97,7 @@ def ai_cli(phase_ten_scan, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("mode", ["safe", "active"])
 @pytest.mark.parametrize("verbose", [False, True])
-@pytest.mark.parametrize("invalid_count", [1, 10])
+@pytest.mark.parametrize("invalid_count", [1, 3])
 def test_regeneration_progress_and_reports_follow_all_scanning(
     ai_cli, tmp_path, mode, verbose, invalid_count
 ):
@@ -108,21 +107,21 @@ def test_regeneration_progress_and_reports_follow_all_scanning(
     assert result.exit_code == 0, result.exception
     text = " ".join(plain_cli_output(result.stdout).split())
     assert "Generating AI-assisted interpretation..." in text
-    assert "Regenerating (2/10)..." in text
-    assert ("invalid_schema" in text) is verbose
+    assert "Regenerating (2/3)..." in text
+    assert ("invalid_response" in text) is (verbose or invalid_count == 3)
     assert "REJECTED_CANARY" not in text
-    assert len(requests) == min(invalid_count + 1, 10)
+    assert len(requests) == min(invalid_count + 1, 3)
     assert len(targets) == int(mode == "active")
     assert events == (["safe", "active_complete", "ai"] if mode == "active" else ["safe", "ai"])
-    if invalid_count == 10:
-        assert "could not produce a valid interpretation after 10 attempts" in text
-        assert "Deterministic scan completed normally" in text
+    if invalid_count == 3:
+        assert "could not produce a valid interpretation after 3 attempts" in text
+        assert ("Deterministic scan completed normally" in text) is verbose
     else:
-        assert text.count("AI-ASSISTED INTERPRETATION") == 1
+        assert text.count("AI-ASSISTED INTERPRETATION" if verbose else "AI-ASSISTED SUMMARY") == 1
     report = json.loads(next((tmp_path / "gqlsleuth-reports").glob("*.json")).read_text("utf8"))
     ai_result = report["ai_interpretation"]
     assert ai_result["attempt_count"] == len(requests)
-    assert ai_result["validation_failures"] == ["invalid_schema"] * invalid_count
+    assert ai_result["validation_failures"] == ["invalid_response"] * invalid_count
 
 
 @pytest.mark.parametrize("interrupt_at", [1, 2])
@@ -246,11 +245,17 @@ def test_one_ai_inference_follows_completed_safe_and_active_behavior(
     result = invoke(mode, ai=True, input=selection, verbose=verbose)
     assert result.exit_code == baseline.exit_code == 0
     displayed = result.stdout.replace("Generating AI-assisted interpretation...\n", "")
-    # Unified operation blocks now contain optional AI prose. The preceding deterministic
-    # assessment and exact target request sequence must still remain identical.
-    prefix = displayed.split("OPERATION REVIEW", 1)[0]
+    # Include verbose Operation Review in the deterministic output comparison.
+    boundary = "EXECUTION RESULTS" if verbose else "AI-ASSISTED SUMMARY"
+    prefix = displayed.split(boundary, 1)[0]
     prefix = "\n".join(line for line in prefix.split("\n") if not line.startswith("AI attempt "))
-    assert prefix == baseline.stdout.split("OPERATION REVIEW", 1)[0]
+    baseline_boundary = "EXECUTION RESULTS" if verbose else "IMPORTANT LIMITATIONS"
+    expected = baseline.stdout.split(baseline_boundary, 1)[0]
+    if not verbose:
+        prefix = prefix.rsplit("\n", 2)[0]
+        assert expected.startswith(prefix.rstrip())
+    else:
+        assert prefix == expected
     assert events == (["safe", "active_complete", "ai"] if mode == "active" else ["safe", "ai"])
     assert len(ai_requests) == 1
     assert len(target_requests) == mutation_count * 2
@@ -263,9 +268,21 @@ def test_one_ai_inference_follows_completed_safe_and_active_behavior(
     if mode == "active":
         assert results[-1].selected_indices == ((1,) if mutation_count else ())
         assert results[-1].confirmed is bool(mutation_count)
-    assert "AI-ASSISTED INTERPRETATION" in result.stdout
-    assert "AI-generated interpretation" in result.stdout
+    assert ("AI-ASSISTED INTERPRETATION" if verbose else "AI-ASSISTED SUMMARY") in result.stdout
+    assert (
+        "AI-generated interpretation" if verbose else "Advisory AI interpretation"
+    ) in result.stdout
     assert "HIDDEN_REASONING_CANARY" not in result.stdout
+
+
+def test_inspecting_a_retained_query_does_not_change_ai_input(ai_cli):
+    skipped = invoke("safe", ai=True)
+    inspected = invoke("safe", ai=True, input="health\n")
+    assert skipped.exit_code == inspected.exit_code == 0
+    assert "QUERY RESPONSE" in inspected.stdout and "QUERY RESPONSE" not in skipped.stdout
+    _, target_requests, ai_requests, _, _ = ai_cli
+    assert target_requests == []
+    assert len(ai_requests) == 2 and ai_requests[0] == ai_requests[1]
 
 
 @pytest.mark.parametrize("fail", [None, "connection", "transport"])
@@ -291,8 +308,8 @@ def test_optional_ai_reports_preserve_deterministic_data_even_on_failure(ai_cli,
         if path.suffix != ".json":
             assert "AI-Assisted Interpretation" in text
     if fail:
-        assert "AI assistance unavailable" in result.stdout
-        assert "Deterministic scan completed normally" in " ".join(result.stdout.split())
+        assert "AI status: unavailable" in " ".join(result.stdout.split())
+        assert "SECURITY ASSESSMENT" in result.stdout
         assert "Traceback" not in result.output
         if fail == "transport":
             assert report["ai_interpretation"]["error_code"] == "transport_failed"

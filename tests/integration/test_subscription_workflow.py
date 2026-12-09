@@ -228,7 +228,7 @@ def test_disabled_noninteractive_identical_http_and_ai(controlled, monkeypatch):
         "interpret_completed_scan",
         lambda result, **options: contexts.append(build_ai_context(result)),
     )
-    monkeypatch.setattr(cli, "render_ai", lambda *args, **kwargs: None)
+    monkeypatch.setattr("gqlsleuth.presentation.completed.render_ai", lambda *args, **kwargs: None)
     with LocalSubscriptionTarget() as target:
         args = ["scan", target.target, "--mode", "active", "--ai"]
         off = CliRunner().invoke(cli.app, args)

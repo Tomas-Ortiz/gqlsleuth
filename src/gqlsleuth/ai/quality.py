@@ -65,6 +65,8 @@ def enforce_interpretation_grounding(
             ("interpretation", "manual_follow_up"),
             ("manual_follow_up", "interpretation"),
         ):
+            if field == "manual_follow_up" and not item.manual_follow_up:
+                continue
             probe = empty.model_copy(
                 update={"operation_interpretations": (item.model_copy(update={sibling: _NEUTRAL}),)}
             )

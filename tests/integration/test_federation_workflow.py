@@ -183,7 +183,7 @@ def test_disabled_noninteractive_baseline_requests_ai_unchanged(controlled, monk
         "interpret_completed_scan",
         lambda result, **options: contexts.append(build_ai_context(result)),
     )
-    monkeypatch.setattr(cli, "render_ai", lambda *args, **kwargs: None)
+    monkeypatch.setattr("gqlsleuth.presentation.completed.render_ai", lambda *args, **kwargs: None)
     options = [
         "scan",
         TARGET,

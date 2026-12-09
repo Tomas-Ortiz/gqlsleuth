@@ -1,4 +1,4 @@
-"""V2 exact operation coverage and bounded referenced interpretation, entirely offline."""
+"""V2 partial operation coverage and bounded referenced interpretation, entirely offline."""
 
 import json
 from copy import deepcopy
@@ -17,7 +17,7 @@ def context(phase_ten_scan):
 
 
 @pytest.mark.parametrize("count", [0, 1, 5, 8, 12])
-def test_exact_operation_coverage_and_schema(context, count):
+def test_bounded_operation_interpretations_and_schema(context, count):
     operation = context.operations[0]
     context = context.model_copy(
         update={
@@ -36,7 +36,7 @@ def test_exact_operation_coverage_and_schema(context, count):
         o.operation for o in context.operations
     ]
     schema = build_response_schema(context)
-    assert schema["properties"]["operation_interpretations"]["minItems"] == count
+    assert "minItems" not in schema["properties"]["operation_interpretations"]
     assert schema["properties"]["operation_interpretations"]["maxItems"] == count
     assert set(schema["properties"]) == {
         "summary_interpretation",
@@ -47,11 +47,25 @@ def test_exact_operation_coverage_and_schema(context, count):
     assert serialize_context(context) == before
 
 
+def test_optional_sections_and_follow_up_are_materialized_as_v2_fields(context):
+    payload = security_answer_fields(context)
+    operation = payload["operation_interpretations"][0]
+    operation.pop("manual_follow_up")
+    payload["operation_interpretations"] = [operation]
+    del payload["review_insights"], payload["limitations"]
+    result = validate_interpretation(json.dumps(payload), context)
+    assert len(result.operation_interpretations) == 1
+    assert result.operation_interpretations[0].manual_follow_up == ""
+    assert result.review_insights == result.limitations == ()
+    assert set(result.model_dump(mode="json")) == set(build_response_schema(context)["properties"])
+    del payload["operation_interpretations"]
+    assert validate_interpretation(json.dumps(payload), context).operation_interpretations == ()
+
+
 @pytest.mark.parametrize(
     "change,code",
     [
-        ("missing", "incomplete_operation_interpretation_set"),
-        ("duplicate", "incomplete_operation_interpretation_set"),
+        ("duplicate", "duplicate_operation_reference"),
         ("invented", "unknown_operation_reference"),
         ("multiple_refs", "invalid_schema"),
         ("extra", "invalid_schema"),
@@ -60,9 +74,7 @@ def test_exact_operation_coverage_and_schema(context, count):
 def test_invalid_operation_coverage(context, change, code):
     payload = security_answer_fields(context)
     entries = payload["operation_interpretations"]
-    if change == "missing":
-        entries.pop()
-    elif change == "duplicate":
+    if change == "duplicate":
         entries[1] = deepcopy(entries[0])
     elif change == "invented":
         entries[0]["operation"] = "endpoint_1/query/UNKNOWN"
@@ -79,7 +91,6 @@ def test_invalid_operation_coverage(context, change, code):
     [
         ("unknown", "unknown_operation_reference"),
         ("duplicate", "invalid_security_references"),
-        ("single", "invalid_schema"),
         ("four_refs", "invalid_schema"),
         ("four_insights", "invalid_schema"),
         ("three_limitations", "invalid_schema"),
@@ -98,8 +109,6 @@ def test_global_reference_and_item_bounds(context, change, code):
         insight["references"][0]["ref"] = "endpoint_1/query/UNKNOWN"
     elif change == "duplicate":
         insight["references"][1] = insight["references"][0]
-    elif change == "single":
-        insight["references"].pop()
     elif change == "four_refs":
         insight["references"] += reference_items(security_facts=["SF999", "SF998"])
     elif change == "four_insights":
@@ -161,7 +170,8 @@ def test_report_resolves_every_operation_and_safe_usage(phase_ten_scan, format):
         assert ai["interpretation"]["summary_interpretation"] == payload["summary_interpretation"]
         assert set(ai["interpretation"]["summary_interpretation"]) == {"text", "references"}
         assert ai["references"]["operations"] == [
-            o.model_dump(mode="json", exclude={"schema_structure"}) for o in context.operations
+            o.model_dump(mode="json", exclude={"schema_structure", "response_observation"})
+            for o in context.operations
         ]
         assert ai["attempts"][0]["usage"]["completion_tokens"] == 713
         assert ai["usage"]["total_completion_tokens"] == 713

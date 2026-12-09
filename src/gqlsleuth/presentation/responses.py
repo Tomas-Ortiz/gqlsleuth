@@ -12,6 +12,7 @@ from gqlsleuth.graphql.response_json import (
 from gqlsleuth.infrastructure.http import HttpResponse
 
 MAX_HUMAN_RESPONSE_BODY_BYTES = 64 * 1024
+MAX_COMPACT_MUTATION_RESPONSE_BYTES = 4 * 1024
 TRUNCATION_NOTICE = (
     "Response truncated for human-readable presentation. "
     "Full response is preserved in canonical JSON evidence."
@@ -69,24 +70,27 @@ def present_response(
     classification: str,
     *,
     duration_seconds: float | None = None,
+    max_body_bytes: int = MAX_HUMAN_RESPONSE_BODY_BYTES,
 ) -> ResponsePresentation:
     """Call only for recorded attempts; absence of an HTTP response stays explicit."""
     return ResponsePresentation(
         classification=classification.upper(),
         http_status=response.status_code if response is not None else None,
         duration_seconds=response.duration_seconds if response is not None else duration_seconds,
-        body=present_response_body(response.body) if response is not None else None,
+        body=present_response_body(response.body, max_bytes=max_body_bytes)
+        if response is not None
+        else None,
     )
 
 
-def present_response_body(body: bytes) -> HumanResponseBody:
+def present_response_body(
+    body: bytes, *, max_bytes: int = MAX_HUMAN_RESPONSE_BODY_BYTES
+) -> HumanResponseBody:
     """Bound input and formatted output, avoiding broken UTF-8 and terminal controls."""
-    truncated = len(body) > MAX_HUMAN_RESPONSE_BODY_BYTES
+    truncated = len(body) > max_bytes
     try:
         # An incomplete final code point at a truncation boundary is simply omitted.
-        text = codecs.getincrementaldecoder("utf-8")().decode(
-            body[:MAX_HUMAN_RESPONSE_BODY_BYTES], final=not truncated
-        )
+        text = codecs.getincrementaldecoder("utf-8")().decode(body[:max_bytes], final=not truncated)
     except UnicodeDecodeError:
         return HumanResponseBody(
             "", "text", "Binary/unrenderable response body; exact bytes remain in JSON evidence."
@@ -115,8 +119,8 @@ def present_response_body(body: bytes) -> HumanResponseBody:
             text = formatted
             language = "json"
     encoded = text.encode("utf-8")
-    if len(encoded) > MAX_HUMAN_RESPONSE_BODY_BYTES:
-        text = encoded[:MAX_HUMAN_RESPONSE_BODY_BYTES].decode("utf-8", errors="ignore")
+    if len(encoded) > max_bytes:
+        text = encoded[:max_bytes].decode("utf-8", errors="ignore")
         truncated = True
     return HumanResponseBody(
         text,
@@ -138,7 +142,7 @@ def compact_mutation_body(body: bytes) -> HumanResponseBody:
     )
     if not body:
         return HumanResponseBody("", "text", "Empty response body.")
-    if len(body) > 4096:
+    if len(body) > MAX_COMPACT_MUTATION_RESPONSE_BYTES:
         return HumanResponseBody(
             "", "text", "Response exceeds the 4 KiB compact preview limit. " + omission
         )
@@ -166,7 +170,7 @@ def compact_mutation_body(body: bytes) -> HumanResponseBody:
     error_count = len(errors) if isinstance(errors, list) else None
     if set(document) <= {"data"} and "data" in document and identifier_only(document["data"]):
         text = json.dumps(document, indent=2, ensure_ascii=True, allow_nan=False)
-        if len(text) <= 4096:
+        if len(text) <= MAX_COMPACT_MUTATION_RESPONSE_BYTES:
             return HumanResponseBody(
                 text, "json", "Observed response, not generated preview values."
             )

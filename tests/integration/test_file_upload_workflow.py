@@ -250,7 +250,7 @@ def test_uploads_do_not_add_ai_calls(controlled, monkeypatch, local_file):
         "interpret_completed_scan",
         lambda result, **options: calls.append(build_ai_context(result)),
     )
-    monkeypatch.setattr(cli, "render_ai", lambda *args, **kwargs: None)
+    monkeypatch.setattr("gqlsleuth.presentation.completed.render_ai", lambda *args, **kwargs: None)
     result = CliRunner().invoke(
         cli.app,
         [

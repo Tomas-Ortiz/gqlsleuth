@@ -32,7 +32,7 @@ MAX_CONTEXT_BYTES = 12_000
 DEFAULT_AI_MODEL = "qwen3:8b"
 DEFAULT_AI_TIMEOUT_SECONDS = 600.0
 MAX_AI_SUMMARY_CHARACTERS = 800
-MAX_AI_ATTEMPTS = 10
+MAX_AI_ATTEMPTS = 3
 AI_NOTICE = (
     "AI-generated interpretation. It may be incomplete, inaccurate, or contain unsupported "
     "inferences. Treat it as analyst assistance only and validate it against GQLSleuth's "
@@ -44,6 +44,7 @@ AI_NOTICE = (
 class AIAnalysisStatus(StrEnum):
     NOT_RUN = "not_run"
     SUCCESS = "success"
+    UNSTRUCTURED = "unstructured"
     UNAVAILABLE = "unavailable"
     HTTP_ERROR = "http_error"
     INVALID_RESPONSE = "invalid_response"
@@ -229,6 +230,9 @@ class AIOperation(AIModel):
     mutation_decision: MutationDecision | None
     # Context-only schema projection; omitted from public reference/report serialization.
     schema_structure: AIOperationStructure | None = None
+    response_observation: (
+        Literal["non_null_data", "null_data", "resolver_missing_arguments"] | None
+    ) = None
 
 
 class AISchemaSummary(AIModel):
@@ -291,7 +295,7 @@ class AIReferences(AIModel):
     """One structural bound across both exact reference kinds."""
 
     references: tuple[AIReference, ...] = Field(
-        max_length=3, json_schema_extra={"uniqueItems": True}
+        default=(), max_length=3, json_schema_extra={"uniqueItems": True}
     )
 
     @property
@@ -308,13 +312,12 @@ class AISummaryInterpretation(AIReferences):
         str,
         Field(
             strict=True,
-            min_length=1,
             max_length=800,
             description="2-4 complete sentences, normally 180-350 characters total. "
             "Interpret review themes, not counts or outcomes. "
             "Finish naturally well before the 800-character ceiling.",
         ),
-    ]
+    ] = ""
 
 
 class AIOperationInterpretation(AIModel):
@@ -323,7 +326,6 @@ class AIOperationInterpretation(AIModel):
         str,
         Field(
             strict=True,
-            min_length=1,
             max_length=300,
             description="One to three concise complete sentences explaining the supplied "
             "observation, its relevance and what remains unknown, not follow-up instructions. "
@@ -331,27 +333,23 @@ class AIOperationInterpretation(AIModel):
             "ordinary-operation role is valid. Interest is not risk/severity; "
             "schema roles and conditional effects are not runtime observations.",
         ),
-    ]
+    ] = ""
     manual_follow_up: Annotated[
         str,
         Field(
             strict=True,
-            min_length=1,
             max_length=220,
             description="One short, specific authorized non-destructive manual-review direction, "
             "preferably 'Verify whether ...'. Do not repeat the interpretation, assert missing "
             "controls or imply validation was performed. A neutral limited follow-up is valid "
             "when no targeted issue is supported. Finish naturally.",
         ),
-    ]
+    ] = ""
 
 
 class AIReviewInsight(AIReferences):
-    references: tuple[AIReference, ...] = Field(
-        min_length=2, max_length=3, json_schema_extra={"uniqueItems": True}
-    )
-    interpretation: Annotated[str, Field(strict=True, min_length=1, max_length=350)]
-    manual_follow_up: Annotated[str, Field(strict=True, min_length=1, max_length=220)]
+    interpretation: Annotated[str, Field(strict=True, max_length=350)] = ""
+    manual_follow_up: Annotated[str, Field(strict=True, max_length=220)] = ""
 
 
 class AIInterpretiveLimitation(AIReferences):
@@ -373,10 +371,12 @@ class AIInterpretiveLimitation(AIReferences):
 class AIInterpretation(AIModel):
     """V2 generated contract; deterministic metadata and telemetry are application-owned."""
 
-    summary_interpretation: AISummaryInterpretation
-    operation_interpretations: tuple[AIOperationInterpretation, ...] = Field(max_length=12)
-    review_insights: tuple[AIReviewInsight, ...] = Field(max_length=3)
-    limitations: tuple[AIInterpretiveLimitation, ...] = Field(max_length=2)
+    summary_interpretation: AISummaryInterpretation = AISummaryInterpretation()
+    operation_interpretations: tuple[AIOperationInterpretation, ...] = Field(
+        default=(), max_length=12
+    )
+    review_insights: tuple[AIReviewInsight, ...] = Field(default=(), max_length=3)
+    limitations: tuple[AIInterpretiveLimitation, ...] = Field(default=(), max_length=2)
 
 
 class AIReferenceProjection(AIModel):
@@ -451,6 +451,7 @@ class AIInterpretationResult:
     # None means accounting was not performed (provider failure or older caller).
     # Presentation-only: excluded from canonical report serialization.
     withheld_fields: tuple[AIWithheldField, ...] | None = None
+    unstructured_text: str | None = None
 
 
 @dataclass(frozen=True)

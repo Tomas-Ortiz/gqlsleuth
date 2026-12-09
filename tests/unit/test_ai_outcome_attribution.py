@@ -186,6 +186,28 @@ def test_schema_review_survives_beside_ordinary_outcomes(context, name, observat
             "unsupported_execution_claim",
         ),
         (
+            "systemDebug",
+            "The systemDebug query accepts arguments.",
+            "unsupported_review_conclusion",
+        ),
+        (
+            "systemDiagnostics",
+            "The systemDiagnostics query was confirmed to execute "
+            "arbitrary operating-system commands.",
+            "unsupported_review_conclusion",
+        ),
+        (
+            "systemDiagnostics",
+            "The systemDiagnostics query provides access to sensitive system information.",
+            "unsupported_review_conclusion",
+        ),
+        (
+            "systemDebug",
+            "The systemDebug query returns null data, suggesting no sensitive "
+            "information exposure.",
+            "unsupported_review_conclusion",
+        ),
+        (
             "uploadPaste",
             "The mutation was NOT_SELECTED because it required authorization.",
             "unsupported_outcome_inference",

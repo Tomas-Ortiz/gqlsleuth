@@ -154,7 +154,7 @@ def test_cli_confirmation_reports_and_prior_request_invariance(
     )
     assert all(dict(item[2])["authorization"] == SECRET for item in controlled)
     assert SECRET not in after.output
-    assert "ACTIVE MUTATION CANDIDATES" in after.output
+    assert "DISCOVERED OPERATIONS" in after.output
     assert after.output.count("Execute bounded sequential object discovery?") == int(interactive)
     assert "Execute these" not in after.output
     report = json.loads(next((tmp_path / "on").glob("*.json")).read_text())
@@ -315,7 +315,7 @@ def test_cli_ai_call_count_unchanged(controlled, monkeypatch):
         return None
 
     monkeypatch.setattr(cli, "interpret_completed_scan", interpret)
-    monkeypatch.setattr(cli, "render_ai", lambda *args, **kwargs: None)
+    monkeypatch.setattr("gqlsleuth.presentation.completed.render_ai", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli, "_interactive_stdin", lambda: True)
     before = CliRunner().invoke(cli.app, ["scan", TARGET, "--mode", "active", "--ai"], input="\n\n")
     after = CliRunner().invoke(cli.app, ["scan", TARGET, *OPTIONS, "--ai"], input="\n\ny\n")

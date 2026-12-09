@@ -6,13 +6,13 @@ from gqlsleuth.reporting.models import ReportContext
 from gqlsleuth.reporting.presentation import ReportEntry, ReportSection
 
 
-def operation_review_section(report: ReportContext) -> ReportSection:
+def operation_review_section(report: ReportContext, *, include_ai: bool = True) -> ReportSection:
     """Keep deterministic reasons and optional model prose separately attributed.
 
     An unmapped AI identity stays a standalone opaque-reference block. Never infer an
     endpoint from a matching name, even when only one candidate currently has that name.
     """
-    ai = report.ai_interpretation
+    ai = report.ai_interpretation if include_ai else None
     urls = dict(report.ai_endpoint_urls)
     blocks = dict(interpretation_sections(ai)).get("Operation Analysis", ()) if ai else ()
     by_key = {}
@@ -64,10 +64,6 @@ def operation_review_section(report: ReportContext) -> ReportSection:
                 "AI " + text if text.startswith("Interpretation:") else text
                 for text in matched_block.paragraphs
             )
-        elif ai and ai.interpretation:
-            paragraphs += (
-                "No AI operation entry supplied; bounded context does not cover every operation.",
-            )
         entries.append(
             ReportEntry(
                 f"{operation.kind.value.title()}: {operation.name}",
@@ -92,12 +88,14 @@ def operation_review_section(report: ReportContext) -> ReportSection:
                 references=block.references,
             )
         )
+    notice = "Review interest is not vulnerability severity."
+    if include_ai:
+        notice += (
+            " Deterministic reasons and optional AI interpretation are separately attributed; "
+            "AI requires manual validation."
+        )
     return ReportSection(
         "Operation Review",
-        paragraphs=(
-            "Review interest is not vulnerability severity. Deterministic reasons and "
-            "optional AI interpretation are separately attributed; AI requires manual validation.",
-        )
-        + (() if entries else ("None recorded.",)),
+        paragraphs=(notice,) + (() if entries else ("None recorded.",)),
         entries=tuple(entries),
     )
