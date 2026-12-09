@@ -310,7 +310,9 @@ def test_full_gateway_timeout_and_transport_timeout_preserve_distinct_provenance
     expected_category = "network_failure" if transport_timeout else "endpoint_error"
     expected_status = "failed" if transport_timeout else "blocked"
     full_reason = (
-        "HTTP request timed out." if transport_timeout else "HTTP 504 prevented introspection."
+        "HTTP response read timed out."
+        if transport_timeout
+        else "HTTP 504 prevented introspection."
     )
     summary = (
         "Full retrieval unsuccessful"
@@ -330,7 +332,7 @@ def test_full_gateway_timeout_and_transport_timeout_preserve_distinct_provenance
     if transport_timeout:
         assert endpoint.full_response is None
         assert endpoint.full_error_type == "HttpTimeoutError"
-        assert endpoint.full_error_message == "HTTP request timed out."
+        assert endpoint.full_error_message == full_reason
     else:
         assert endpoint.full_error_type is None and endpoint.full_error_message is None
         assert endpoint.full_response.status_code == 504
@@ -372,8 +374,8 @@ def test_full_gateway_timeout_and_transport_timeout_preserve_distinct_provenance
         )
         text = " ".join(output.getvalue().split())
         assert summary in text
-        assert "Introspection ENABLED: 1" in text
-        assert "Schema retrieval " + expected_status.upper() + ": 1" in text
+        assert "Introspection ENABLED" in text
+        assert "Schema retrieval " + expected_status.upper() in text
         assert "\x1b" not in text
     for format in (ReportFormat.MARKDOWN, ReportFormat.HTML):
         text = render_report(report, format).replace("\\", "")
@@ -644,9 +646,7 @@ def test_final_retrieval_path_survives_evidence_console_and_report_projection(
                     "PROGRESSIVE" if provenance == "Progressive recovery" else provenance
                 ) in text
                 assert (
-                    ("Recovery" if renderer is render_completed_assessment else "Full and reduced")
-                    if provenance == "Progressive recovery"
-                    else "Full retrieval"
+                    "Recovery" if provenance == "Progressive recovery" else "Full retrieval"
                 ) in text
             else:
                 assert "fallback" not in text.lower()
@@ -655,7 +655,7 @@ def test_final_retrieval_path_survives_evidence_console_and_report_projection(
             assert "__schema" not in text
             if renderer is render_completed_assessment:
                 if status in {"blocked", "failed"}:
-                    assert "Not assessed" in text
+                    assert "Operation counts Not available" in text
                 elif status == "partial":
                     assert "partial coverage" in text
     for format in (ReportFormat.MARKDOWN, ReportFormat.HTML):
@@ -722,7 +722,7 @@ def test_complete_mock_pipeline_provenance_reports_ai_and_no_new_execution_autho
         render_pre_active_context(Console(file=output, theme=CONSOLE_THEME, width=60), safe)
         assert expected.value.upper() in output.getvalue()
         if fallback:
-            assert "Partial schema" in output.getvalue()
+            assert "partial coverage" in output.getvalue()
 
     report = build_report(safe)
     canonical = json.loads(render_report(report, ReportFormat.JSON))
@@ -740,7 +740,7 @@ def test_complete_mock_pipeline_provenance_reports_ai_and_no_new_execution_autho
             output = StringIO()
             render(Console(file=output, theme=CONSOLE_THEME, width=120), safe, verbose=verbose)
             assert expected.value.upper() in output.getvalue()
-            assert "BLOCKED" not in output.getvalue()
+            assert "Schema retrieval BLOCKED" not in " ".join(output.getvalue().split())
     for format in (ReportFormat.MARKDOWN, ReportFormat.HTML):
         rendered = render_report(report, format)
         assert expected.value.upper() in rendered

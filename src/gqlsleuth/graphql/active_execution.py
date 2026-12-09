@@ -18,12 +18,25 @@ DESTRUCTIVE_ACTION_TOKENS = (
     "burn",
     "truncate",
 )
+HIGH_IMPACT_ACTIONS = frozenset(
+    {
+        ("flush", "redis"),
+        ("initialize", "all"),
+        ("recalculate", "all"),
+        ("merge", "all", "stock"),
+        ("rebuild", "order", "journal"),
+        ("start", "catalog", "import"),
+        ("publish", "message"),
+    }
+)
 
 
 def destructive_tokens(operation_name: str) -> tuple[str, ...]:
     """Inspect only exact identifier tokens, never arguments, output, or interest scores."""
-    terms = frozenset(normalize_terms(operation_name))
-    return tuple(token for token in DESTRUCTIVE_ACTION_TOKENS if token in terms)
+    words = normalize_terms(operation_name)
+    if words in HIGH_IMPACT_ACTIONS:
+        return (" ".join(words),)
+    return tuple(token for token in DESTRUCTIVE_ACTION_TOKENS if token in words)
 
 
 def assess_mutation(

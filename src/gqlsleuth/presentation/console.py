@@ -3,8 +3,10 @@
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from http import HTTPStatus
 from json import dumps
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from rich import box
 from rich.console import Console, Group
@@ -17,12 +19,17 @@ from rich.text import Text
 from rich.theme import Theme
 
 from gqlsleuth.ai.models import AI_NOTICE, AIAnalysisStatus, AIInterpretationResult
-from gqlsleuth.application.active_execution import ActiveExecutionScanResult
+from gqlsleuth.application.active_execution import (
+    ActiveExecutionScanResult,
+    ActiveMutationPreviewResult,
+)
 from gqlsleuth.application.differential_review import DifferentialScanResult
 from gqlsleuth.application.operation_analysis import EndpointOperationAnalysisResult
+from gqlsleuth.application.progressive_introspection import ProgressiveRecoveryResult
 from gqlsleuth.application.safe_execution import QueryExecutionResult, SafeExecutionScanResult
 from gqlsleuth.application.schema_parsing import EndpointSchemaResult
 from gqlsleuth.domain.active import MutationDecision, MutationPreview
+from gqlsleuth.domain.analysis import PRIORITY_RANK, InterestPriority, OperationKind
 from gqlsleuth.domain.differential import DIFFERENTIAL_NOTICE
 from gqlsleuth.domain.execution import QueryExecutionStatus
 from gqlsleuth.domain.models import ConfidenceLevel, ScanMode
@@ -30,8 +37,9 @@ from gqlsleuth.domain.query_generation import QueryGenerationResult
 from gqlsleuth.domain.security_review import (
     SECURITY_REVIEW_NOTICE,
     GraphQLSecurityReviewResult,
-    SecurityCandidateType,
 )
+from gqlsleuth.graphql.active_execution import destructive_tokens
+from gqlsleuth.graphql.response_json import decode_response_json
 from gqlsleuth.infrastructure.http import HttpResponse
 from gqlsleuth.infrastructure.redirect_consent import RedirectNotice
 from gqlsleuth.presentation.capabilities import capability_wording
@@ -47,6 +55,8 @@ from gqlsleuth.presentation.object_lookup import (
 )
 from gqlsleuth.presentation.priorities import priority_label, style_priority_terms
 from gqlsleuth.presentation.responses import (
+    MAX_COMPACT_MUTATION_RESPONSE_BYTES,
+    MAX_HUMAN_RESPONSE_BODY_BYTES,
     NULL_DATA_NOTICE,
     SUCCESS_NOTICE,
     present_response,
@@ -289,31 +299,208 @@ def render_redirect_notice(console: Console, notice: RedirectNotice) -> None:
 
 
 def render_active_gate(console: Console) -> None:
+    _major_section(console, "ACTIVE Validation")
     console.print(
         "ACTIVE mode: use only against systems you are authorized to test.", style="gql.warning"
     )
 
 
-def render_pre_active_context(
+def _diagnostic_url(url: str) -> str:
+    """Omit credentials and query values from displayed transport addresses."""
+    parts = urlsplit(url)
+    return parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
+
+
+def _http_diagnostic(response: HttpResponse, fallback: str) -> str:
+    if response.status_code >= 400:
+        try:
+            phrase = HTTPStatus(response.status_code).phrase
+        except ValueError:
+            phrase = ""
+        return f"HTTP {response.status_code} {phrase}".rstrip()
+    if 300 <= response.status_code < 400:
+        return f"HTTP {response.status_code} redirect response"
+    content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if content_type == "text/html" or response.body.lstrip().lower().startswith(
+        (b"<!doctype html", b"<html")
+    ):
+        return "HTML response instead of GraphQL JSON"
+    try:
+        payload = decode_response_json(response.body)
+    except (ValueError, RecursionError):
+        return (
+            "Invalid JSON response"
+            if not content_type or "json" in content_type
+            else "Unexpected content type"
+        )
+    if isinstance(payload, dict) and payload.get("errors"):
+        return "GraphQL response contains errors"
+    return fallback
+
+
+def _render_scan_diagnostics(
+    console: Console, result: SafeExecutionScanResult, *, verbose: bool
+) -> None:
+    introspection = result.query_generation.operation_analysis.schema_scan.introspection
+    detection = introspection.detection
+    by_url = {item.candidate_url: item for item in detection.detections}
+    failures: list[tuple[str, str, HttpResponse | None, str, str | None]] = []
+    for probe in detection.discovery.probes:
+        confirmed = by_url.get(probe.candidate_url)
+        if confirmed and confirmed.confidence in {
+            ConfidenceLevel.CONFIRMED,
+            ConfidenceLevel.PROBABLE,
+        }:
+            continue
+        failures.append(
+            (
+                "Discovery GET",
+                probe.candidate_url,
+                probe.response,
+                _http_diagnostic(probe.response, "Endpoint was not recognized as GraphQL")
+                if probe.response
+                else probe.error_message or "No HTTP response received",
+                probe.error_type,
+            )
+        )
+        if confirmed and confirmed.post_probe_required:
+            response = confirmed.post_response
+            failures.append(
+                (
+                    "Discovery POST",
+                    probe.candidate_url,
+                    response,
+                    _http_diagnostic(response, "Endpoint was not recognized as GraphQL")
+                    if response
+                    else confirmed.post_error_message or "No HTTP response received",
+                    confirmed.post_error_type,
+                )
+            )
+    for item in introspection.introspections:
+        for stage, classified, response, error_type, error_message in (
+            (
+                "Introspection POST",
+                item.minimal_result,
+                item.minimal_response,
+                item.minimal_error_type,
+                item.minimal_error_message,
+            ),
+            (
+                "Full schema POST",
+                item.full_result,
+                item.full_response,
+                item.full_error_type,
+                item.full_error_message,
+            ),
+            (
+                "Reduced schema POST",
+                item.reduced_result,
+                item.reduced_response,
+                item.reduced_error_type,
+                item.reduced_error_message,
+            ),
+        ):
+            if (
+                not verbose
+                and stage != "Introspection POST"
+                and item.schema_retrieval_status.value in {"retrieved", "partial"}
+            ):
+                continue
+            if classified is not None and classified.status.value != "enabled":
+                label = classified.status.value.replace("_", " ").capitalize()
+                detail = _http_diagnostic(response, label) if response else error_message or label
+                if response:
+                    detail = f"{label} · {detail}" if detail != label else label
+                failures.append((stage, item.endpoint, response, detail, error_type))
+    if not failures:
+        return
+    _section(console, "Scan Diagnostics")
+    if not verbose:
+        for (stage, detail), count in Counter(
+            (stage, detail) for stage, _, _, detail, _ in failures
+        ).items():
+            multiple = f" ({count} attempts)" if count > 1 else ""
+            console.print(Text(f"{stage}: {detail}{multiple}"))
+        return
+    for stage, url, response, detail, error_type in failures:
+        console.print(Text(f"{stage} {_diagnostic_url(url)}: {detail}"))
+        if response:
+            console.print(
+                Text(
+                    f"HTTP {response.status_code} · "
+                    f"Final URL: {_diagnostic_url(response.final_url)}"
+                    f" · Redirects: {response.redirect_count}"
+                )
+            )
+        else:
+            console.print(Text(f"No HTTP response · {error_type or 'Unclassified failure'}"))
+
+
+def _recovered_root_fields(recovery: ProgressiveRecoveryResult) -> Iterator[tuple[str, str]]:
+    if recovery.catalogue:
+        fields = {item.name: item.field_names for item in recovery.types}
+        for role, root_name in recovery.catalogue.roots:
+            for name in fields.get(root_name or "") or ():
+                yield role.removesuffix("Type"), name
+
+
+def _mutation_safety(name: str, decision: MutationDecision | None) -> MutationDecision | None:
+    if decision is not None:
+        return decision
+    return MutationDecision.BLOCKED_SAFETY if destructive_tokens(name) else None
+
+
+def blocked_mutation_count(
+    result: SafeExecutionScanResult, preview: ActiveMutationPreviewResult | None
+) -> int:
+    """Count unique discovered Mutations with the inventory's safety classification."""
+    analysis = result.query_generation.operation_analysis
+    discovered = {
+        (operation.endpoint, operation.name)
+        for endpoint in analysis.endpoints
+        for operation in endpoint.operations
+        if operation.kind is OperationKind.MUTATION
+    }
+    for probe in analysis.schema_scan.introspection.introspections:
+        if probe.progressive:
+            discovered.update(
+                (probe.endpoint, name)
+                for kind, name in _recovered_root_fields(probe.progressive)
+                if kind == "mutation"
+            )
+    decisions = (
+        {
+            (candidate.generated_mutation.endpoint, candidate.generated_mutation.operation_name): (
+                candidate.decision
+            )
+            for candidate in preview.candidates
+        }
+        if preview is not None
+        else {}
+    )
+    return sum(
+        _mutation_safety(name, decisions.get((endpoint, name))) is MutationDecision.BLOCKED_SAFETY
+        for endpoint, name in discovered
+    )
+
+
+def render_scan_intro(
     console: Console,
     result: SafeExecutionScanResult,
     *,
-    requested_groups: tuple[str, ...] = (),
-    include_standard_stages: bool = True,
-) -> None:
-    """Show retained SAFE facts before ACTIVE interaction, without preparing probes."""
-    generation = result.query_generation
-    schema_scan = generation.operation_analysis.schema_scan
+    preview: ActiveMutationPreviewResult | None = None,
+    verbose: bool = False,
+) -> dict[tuple[str, str, str], str]:
+    """Render the shared SAFE/ACTIVE overview and every retained root field once."""
+    from gqlsleuth.rules.loader import load_bundled_rules
+    from gqlsleuth.rules.operation_analysis import subscription_interests
+
+    analysis = result.query_generation.operation_analysis
+    schema_scan = analysis.schema_scan
     introspection = schema_scan.introspection
     discovery = introspection.detection.discovery
-    if discovery.mode is not ScanMode.ACTIVE:
-        return
-    _section(console, "Pre-ACTIVE Context")
-    console.print("SAFE workflow complete; ACTIVE validation has not run.", style="gql.secondary")
     console.print(Text("Target: " + discovery.target.original_url, style="gql.metadata"))
-    console.print("Mode: ACTIVE")
-    for note in discovery_scope_notes(discovery.target, discovery.evidence):
-        console.print(Text(note), style="gql.secondary")
+    console.print("Mode: " + discovery.mode.value.upper())
     endpoints = tuple(
         dict.fromkeys(
             item.candidate_url
@@ -321,76 +508,176 @@ def render_pre_active_context(
             if item.confidence in {ConfidenceLevel.CONFIRMED, ConfidenceLevel.PROBABLE}
         )
     )
-    summaries = []
     for endpoint in endpoints:
         console.print(Text("GraphQL endpoint: " + endpoint, style="gql.metadata"))
-        probe = next(
-            (item for item in introspection.introspections if item.endpoint == endpoint), None
-        )
-        schema = next(
-            (item for item in schema_scan.schemas if item.endpoint == endpoint and item.success),
-            None,
-        )
+    for note in discovery_scope_notes(discovery.target, discovery.evidence):
+        if verbose or "scope" in note.lower():
+            console.print(Text(note), style="gql.secondary")
+
+    _major_section(console, "GraphQL Overview")
+    schemas = {item.endpoint: item for item in schema_scan.schemas if item.success}
+    probes = {item.endpoint: item for item in introspection.introspections}
+    if not endpoints:
+        console.print("No confirmed or probable GraphQL endpoints.", style="gql.secondary")
+    for endpoint in endpoints:
+        if len(endpoints) > 1:
+            _endpoint_heading(console, endpoint)
+        probe = probes.get(endpoint)
+        schema = schemas.get(endpoint)
         summary = schema.summary if schema else None
-        if summary is not None:
-            summaries.append(summary)
         rows = Table.grid(padding=(0, 2))
         rows.add_row(
             "Introspection",
-            _status(probe.minimal_result.status.value) if probe else Text("Not attempted"),
+            _status(probe.minimal_result.status.value) if probe else Text("Not assessed"),
         )
-        rows.add_row(
-            "Schema retrieval",
-            _status(probe.schema_retrieval_status.value) if probe else Text("Not attempted"),
-        )
-        for label, count in (
-            ("Queries", summary.query_field_count if summary else None),
-            ("Mutations", summary.mutation_field_count if summary else None),
-            ("Subscriptions", summary.subscription_field_count if summary else None),
-        ):
-            rows.add_row(label, str(count) if count is not None else "Not available")
+        if probe:
+            rows.add_row("Schema retrieval", _status(probe.schema_retrieval_status.value))
+        if summary:
+            for label, count in (
+                ("Queries", summary.query_field_count),
+                ("Mutations", summary.mutation_field_count),
+                ("Subscriptions", summary.subscription_field_count),
+            ):
+                qualifier = (
+                    " (partial coverage)"
+                    if schema and schema.schema_retrieval_status.value == "partial"
+                    else ""
+                )
+                rows.add_row(label, str(count) + qualifier)
+        else:
+            rows.add_row("Operation counts", "Not available")
         console.print(rows)
         if probe and probe.progressive:
-            from gqlsleuth.presentation.recovery import present_recovery
-
-            recovery = present_recovery(probe.progressive)
-            recovery_rows = Table.grid(padding=(0, 2))
-            for label, value in recovery.rows:
-                recovery_rows.add_row(Text(label), Text(value))
-            console.print(recovery_rows)
-            for paragraph in recovery.context:
-                console.print(Text(paragraph), style="gql.secondary")
-        elif probe and probe.schema_retrieval_summary:
-            console.print(probe.schema_retrieval_summary, style="gql.secondary", markup=False)
-        if probe and probe.schema_retrieval_status.value == "partial":
             console.print(
-                "Partial schema: counts describe retrieved content; coverage may be incomplete.",
+                Text(f"Recovery: PROGRESSIVE · {probe.progressive.summary}"),
                 style="gql.secondary",
             )
-    if not endpoints:
-        console.print("No confirmed or probable GraphQL endpoints.", style="gql.secondary")
-    if len(summaries) < len(endpoints):
-        console.print("Operation counts require a parsed schema.", style="gql.secondary")
-    groups = []
-    if include_standard_stages:
-        if any(summary.mutation_field_count for summary in summaries):
-            groups.append("Mutations")
-        if any(item.attempted for item in result.executions):
-            groups.append("Query-Shape")
-        if generation.security_review and any(
-            item.candidate_type is SecurityCandidateType.RECURSIVE_GRAPH_REVIEW
-            for item in generation.security_review.candidates
-        ):
-            groups.append("Query-Depth")
-    if groups:
-        console.print("Surface-supported ACTIVE groups: " + ", ".join(groups), markup=False)
-    if requested_groups:
-        console.print("Requested ACTIVE groups: " + ", ".join(requested_groups), markup=False)
-    if groups or requested_groups:
-        console.print(
-            "Eligibility and exact requests follow in previews; confirmation is still required.",
-            style="gql.secondary",
+        elif probe and probe.schema_retrieval_summary:
+            console.print(Text(probe.schema_retrieval_summary), style="gql.secondary")
+    _render_scan_diagnostics(console, result, verbose=verbose)
+
+    _major_section(console, "Discovered Operations")
+    identifiers = {
+        (item.endpoint, "query", item.operation_name): f"Q{index}"
+        for index, item in enumerate(result.executions, 1)
+    }
+    candidates = (
+        {
+            (item.generated_mutation.endpoint, item.generated_mutation.operation_name): (
+                index,
+                item,
+            )
+            for index, item in enumerate(preview.candidates, 1)
+        }
+        if preview
+        else {}
+    )
+    identifiers.update(
+        {
+            (endpoint, "mutation", name): f"M{index}"
+            for (endpoint, name), (index, _) in candidates.items()
+        }
+    )
+    counts = Counter(query=len(result.executions), mutation=len(candidates))
+    skipped_queries = {
+        (item.endpoint, item.operation_name): item.status.value
+        for item in result.executions
+        if item.status in {QueryExecutionStatus.SKIPPED_SAFETY, QueryExecutionStatus.SKIPPED_LIMIT}
+    }
+    operations = {item.endpoint: item.operations for item in analysis.endpoints}
+    rules = (
+        load_bundled_rules()
+        if any(entry.schema and entry.schema.subscription_root for entry in schemas.values())
+        else None
+    )
+    shown = False
+    ranks: dict[InterestPriority | None, int] = {
+        priority: rank for priority, rank in PRIORITY_RANK.items()
+    }
+    ranks[None] = len(PRIORITY_RANK)
+    for endpoint in endpoints:
+        entries: dict[tuple[str, str], tuple[InterestPriority | None, int]] = {
+            (operation.kind.value, operation.name): (operation.priority, operation.interest_score)
+            for operation in operations.get(endpoint, ())
+        }
+        schema = schemas.get(endpoint)
+        if rules and schema and schema.schema:
+            entries.update(
+                {
+                    ("subscription", name): (priority, score)
+                    for name, priority, score in subscription_interests(schema.schema, rules)
+                }
+            )
+        probe = probes.get(endpoint)
+        recovery = probe.progressive if probe else None
+        if recovery:
+            for kind, name in _recovered_root_fields(recovery):
+                entries.setdefault((kind, name), (None, 0))
+        if not entries:
+            continue
+        shown = True
+        if len(endpoints) > 1:
+            _endpoint_heading(console, endpoint)
+        table = _table("ID", "Type", "Operation", "Review Interest", "Safety")
+        ordered = sorted(
+            entries,
+            key=lambda key: (
+                ranks[entries[key][0]],
+                -entries[key][1],
+                key[0],
+                key[1].casefold(),
+                key[1],
+            ),
         )
+        for kind, name in ordered:
+            priority, _ = entries[kind, name]
+            key = (endpoint, kind, name)
+            if key not in identifiers:
+                counts[kind] += 1
+                identifiers[key] = f"{kind[0].upper()}{counts[kind]}"
+            identifier = identifiers[key]
+            choice = candidates.get((endpoint, name)) if kind == "mutation" else None
+            safety = "-"
+            if kind == "mutation":
+                decision = _mutation_safety(name, choice[1].decision if choice else None)
+                if decision is not None:
+                    safety = decision.value
+            elif kind == "query" and (endpoint, name) in skipped_queries:
+                safety = skipped_queries[endpoint, name]
+            priority_text = priority_label(priority, compact=True) if priority else Text("-")
+            safety_text = _status(safety) if safety != "-" else Text("-")
+            if console.width < 65:
+                parts = [Text(f"{identifier} {kind.title()} {name}"), priority_text]
+                if safety != "-":
+                    parts.append(safety_text)
+                console.print(Text(" · ").join(parts))
+                continue
+            table.add_row(
+                Text(identifier),
+                Text(kind.title()),
+                Text(name),
+                priority_text,
+                safety_text,
+            )
+        if console.width >= 65:
+            console.print(table)
+    if not shown:
+        console.print("No root operations were retained.", style="gql.secondary")
+    return identifiers
+
+
+def render_pre_active_context(
+    console: Console,
+    result: SafeExecutionScanResult,
+    *,
+    requested_groups: tuple[str, ...] = (),
+) -> None:
+    """Compatibility entry point for rendering retained ACTIVE context."""
+    schema_scan = result.query_generation.operation_analysis.schema_scan
+    if schema_scan.introspection.detection.discovery.mode is ScanMode.ACTIVE:
+        render_scan_intro(console, result, verbose=True)
+        if requested_groups:
+            console.print(Text("Requested ACTIVE groups: " + ", ".join(requested_groups)))
 
 
 def render_state_warning(console: Console) -> None:
@@ -692,9 +979,13 @@ def render_mutations(
     candidates: tuple[tuple[int, MutationPreview], ...],
     *,
     title: str,
+    prefix: str = "",
 ) -> None:
     """Group endpoints in first-seen order without changing any candidate index."""
     _section(console, title)
+    seen_notes: set[str] = set()
+    if any(candidate.selectable for _, candidate in candidates):
+        console.print("Placeholder values may require manual adjustment.", style="gql.warning")
     groups: dict[str, list[tuple[int, MutationPreview]]] = {}
     for index, candidate in candidates:
         groups.setdefault(candidate.generated_mutation.endpoint, []).append((index, candidate))
@@ -705,10 +996,17 @@ def render_mutations(
         for position, (index, candidate) in enumerate(entries):
             if position:
                 console.print()
-            render_mutation(console, index, candidate)
+            render_mutation(console, index, candidate, seen_notes=seen_notes, prefix=prefix)
 
 
-def render_mutation(console: Console, index: int, candidate: MutationPreview) -> None:
+def render_mutation(
+    console: Console,
+    index: int,
+    candidate: MutationPreview,
+    *,
+    seen_notes: set[str] | None = None,
+    prefix: str = "",
+) -> None:
     """Always show complete authorization-relevant artifacts, independent of verbosity."""
     artifact = candidate.generated_mutation
     priority = priority_label(artifact.operation.priority)
@@ -716,7 +1014,7 @@ def render_mutation(console: Console, index: int, candidate: MutationPreview) ->
         priority if candidate.selectable else _status(candidate.decision.value.replace("_", " "))
     )
     console.print(
-        Text.assemble(f"[{index}] ", label, (f" {artifact.operation_name}", "gql.heading"))
+        Text.assemble(f"[{prefix}{index}] ", label, (f" {artifact.operation_name}", "gql.heading"))
     )
     if not candidate.selectable:
         console.print(Text.assemble("Priority: ", priority))
@@ -730,59 +1028,91 @@ def render_mutation(console: Console, index: int, candidate: MutationPreview) ->
         return
     _document(console, artifact.query_text or "")
     console.print("Variables: " + dumps(artifact.variables, sort_keys=True), markup=False)
-    console.print("Placeholder values may require manual adjustment.", style="gql.warning")
+    if seen_notes is None:
+        console.print("Placeholder values may require manual adjustment.", style="gql.warning")
+        seen_notes = set()
     for note in artifact.manual_adjustments:
-        console.print("Warning: " + note, markup=False, style="gql.warning")
+        if note not in seen_notes:
+            console.print("Warning: " + note, markup=False, style="gql.warning")
+            seen_notes.add(note)
 
 
-def render_active_execution(console: Console, result: ActiveExecutionScanResult) -> None:
+def render_active_execution(
+    console: Console,
+    result: ActiveExecutionScanResult,
+    *,
+    verbose: bool = False,
+    prefix: str = "",
+) -> None:
     attempted = tuple(item for item in result.executions if item.attempted)
     statuses = Counter(item.status for item in attempted)
     _section(console, "Mutation Execution")
-    console.print(SUCCESS_NOTICE, style="gql.secondary")
+    if verbose:
+        console.print(SUCCESS_NOTICE, style="gql.secondary")
     summary = Text(f"{len(attempted)} executed")
     for status in QueryExecutionStatus:
         if statuses[status]:
-            summary.append(f"; {statuses[status]} ")
+            summary.append(f", {statuses[status]} ")
             summary.append(_status(status.value))
-    summary.append(".")
     console.print(summary)
     if any(item.decision is MutationDecision.DECLINED for item in result.executions):
-        console.print(
-            "Batch confirmation declined; no Mutations were executed.", style="gql.warning"
-        )
-    for item in result.executions:
+        console.print("Batch confirmation declined.", style="gql.warning")
+    multiple_endpoints = (
+        len({entry.preview.generated_mutation.endpoint for entry in result.executions}) > 1
+    )
+    indices = {
+        (candidate.generated_mutation.endpoint, candidate.generated_mutation.operation_name): index
+        for index, candidate in enumerate(result.preview.candidates, 1)
+    }
+    for index, item in enumerate(result.executions, 1):
         artifact = item.preview.generated_mutation
+        index = indices.get((artifact.endpoint, artifact.operation_name), index)
+        operation = f"[{prefix}{index}] {artifact.operation_name}"
+        if multiple_endpoints:
+            operation += f" ({artifact.endpoint})"
         if item.attempted:
-            duration = next(
-                (
-                    fact.duration_seconds
-                    for fact in result.execution_evidence
-                    if fact.endpoint == artifact.endpoint
-                    and fact.query == artifact.query_text
-                    and fact.variables == artifact.variables
-                ),
-                None,
-            )
             _render_execution_response(
                 console,
-                artifact.operation_name,
+                operation,
                 item.status.value if item.status else "Not recorded",
                 item.response,
-                duration_seconds=duration,
+                duration_seconds=item.response.duration_seconds
+                if verbose and item.response
+                else None,
                 error_message=item.error_message,
+                compact=not verbose,
             )
+            if (
+                item.status is QueryExecutionStatus.GRAPHQL_ERROR
+                and "required positional argument" in item.reason.casefold()
+            ):
+                _render_mutation_argument_diagnostic(
+                    console, result.safe_execution, artifact.endpoint, artifact.operation_name
+                )
         elif item.selected and item.decision is not MutationDecision.DECLINED:
             outcome = item.status.value if item.status is not None else item.decision.value
-            console.print(
-                Text.assemble(
-                    item.preview.generated_mutation.operation_name + ": ", _status(outcome)
-                )
-            )
-    console.print(
-        "Mutation execution results are evidence, not vulnerability confirmation.",
-        style="gql.secondary",
+            console.print(Text.assemble(operation + ": ", _status(outcome)))
+
+
+def _render_mutation_argument_diagnostic(
+    console: Console, safe: SafeExecutionScanResult, endpoint: str, operation: str
+) -> None:
+    """Show the retained schema when the server reports a resolver argument error."""
+    schemas = safe.query_generation.operation_analysis.schema_scan.schemas
+    schema = next((item.schema for item in schemas if item.endpoint == endpoint), None)
+    root = schema.type_named(schema.mutation_root) if schema and schema.mutation_root else None
+    field = next((item for item in root.fields if item.name == operation), None) if root else None
+    if field is None:
+        return
+    declarations = ", ".join(
+        f"{item.name}: {item.type.render()}"
+        + (" (has default)" if item.default_value is not None else "")
+        for item in field.arguments[:8]
     )
+    if len(field.arguments) > 8:
+        declarations += f" and {len(field.arguments) - 8} more"
+    console.print(Text("Retained schema arguments: " + (declarations or "none")))
+    console.print("The server reported missing resolver arguments. Check its resolver signature.")
 
 
 def _render_execution_response(
@@ -793,12 +1123,27 @@ def _render_execution_response(
     *,
     duration_seconds: float | None = None,
     error_message: str | None = None,
+    compact: bool = False,
 ) -> None:
     console.print()
-    console.print(Text.assemble((operation + " - ", "gql.heading"), _status(status)))
-    view = present_response(response, status, duration_seconds=duration_seconds)
-    console.print("RESPONSE", style="gql.heading")
-    console.print(Text("; ".join(f"{key}: {value}" for key, value in view.details)))
+    if compact:
+        console.print(Text(operation, style="gql.heading"))
+    else:
+        console.print(Text.assemble((operation, "gql.heading"), " - ", _status(status)))
+    view = present_response(
+        response,
+        status,
+        duration_seconds=duration_seconds,
+        max_body_bytes=(
+            MAX_COMPACT_MUTATION_RESPONSE_BYTES if compact else MAX_HUMAN_RESPONSE_BODY_BYTES
+        ),
+    )
+    if compact:
+        http_status = str(view.http_status) if view.http_status is not None else "None"
+        console.print(Text.assemble("Status: ", _status(status), f" | HTTP: {http_status}"))
+    else:
+        console.print("RESPONSE", style="gql.heading")
+        console.print(Text("; ".join(f"{key}: {value}" for key, value in view.details)))
     if response and success_with_null_data(status, response.body):
         console.print("Response data: Null", style="gql.secondary")
         console.print(NULL_DATA_NOTICE, style="gql.secondary")
@@ -811,8 +1156,12 @@ def _render_execution_response(
         if view.body.notice:
             console.print(view.body.notice, style="gql.warning")
         if view.body.text:
-            console.print(
-                Syntax(
+            if compact:
+                console.print("Response:", style="gql.response")
+            syntax = (
+                _json_response_syntax(console, view.body.text)
+                if view.body.language == "json"
+                else Syntax(
                     view.body.text,
                     view.body.language,
                     theme="ansi_dark",
@@ -820,6 +1169,37 @@ def _render_execution_response(
                     word_wrap=True,
                 )
             )
+            console.print(syntax)
+
+
+def _json_response_syntax(console: Console, text: str) -> Syntax:
+    """Reuse the verbose JSON theme without background padding in plain output."""
+    background = None if console.color_system and not console.no_color else "default"
+    return Syntax(text, "json", background_color=background, word_wrap=True)
+
+
+def render_saved_query_response(
+    console: Console, identifier: str, item: QueryExecutionResult, *, show_endpoint: bool
+) -> None:
+    """Display a retained SAFE Query result without executing it again."""
+    _section(console, "Query Response")
+    if show_endpoint:
+        console.print(Text("Endpoint: " + item.endpoint, style="gql.metadata"))
+    operation = f"[{identifier}] {item.operation_name}"
+    if not item.attempted:
+        console.print(Text(operation, style="gql.heading"))
+        console.print(Text.assemble("Status: ", _status(item.status.value)))
+        console.print("No HTTP response is available. The Query was not sent.")
+        console.print(Text(item.reason))
+        return
+    _render_execution_response(
+        console,
+        operation,
+        item.status.value,
+        item.response,
+        error_message=item.error_message or (item.reason if item.response is None else None),
+        compact=True,
+    )
 
 
 def render_ai(
@@ -827,10 +1207,11 @@ def render_ai(
     result: AIInterpretationResult,
     *,
     verbose: bool = False,
-    include_operations: bool = True,
 ) -> None:
-    if not verbose:
-        _render_ai_summary(console, result, operations_in_review=not include_operations)
+    if not verbose or result.status is AIAnalysisStatus.UNSTRUCTURED:
+        _render_ai_summary(console, result)
+        if verbose:
+            _render_ai_usage(console, result)
         return
     _major_section(console, "AI-Assisted Interpretation")
     console.print(AI_NOTICE, markup=False, style="gql.secondary")
@@ -875,9 +1256,13 @@ def render_ai(
     _render_table(console, facts)
     from gqlsleuth.ai.sections import interpretation_sections
 
+    collections = interpretation_sections(result)
+    usable_count = len(dict(collections).get("Operation Analysis", ()))
     console.print(
         "Operation interpretation scope: "
-        f"{len(interpretation.operation_interpretations)} supplied; "
+        f"{metadata.operations_included} considered; "
+        f"{len(interpretation.operation_interpretations)} returned; "
+        f"{usable_count} with usable text; "
         f"{metadata.operations_omitted} omitted from bounded context.",
         markup=False,
     )
@@ -896,11 +1281,10 @@ def render_ai(
                 str(fact.control_kind or fact.evaluation or fact.outcome or "control_observed"),
             )
         _render_table(console, table)
-    collections = interpretation_sections(result)
     for title, entries in collections:
-        if not entries or (title == "Operation Analysis" and not include_operations):
+        if not entries:
             continue
-        _section(console, title)
+        _section(console, "Operation Interpretations" if title == "Operation Analysis" else title)
         for index, entry in enumerate(entries):
             if index:
                 console.print()
@@ -979,63 +1363,120 @@ def _render_ai_quality(console: Console, result: AIInterpretationResult, *, verb
                 )
 
 
-def _render_ai_summary(
-    console: Console, result: AIInterpretationResult, *, operations_in_review: bool = False
-) -> None:
-    from gqlsleuth.ai.sections import operation_label, prose_label
-    from gqlsleuth.presentation.assessment import DEFAULT_MAX_AI_INSIGHTS
+def _render_ai_summary(console: Console, result: AIInterpretationResult) -> None:
+    from gqlsleuth.ai.sections import interpretation_sections, visible_ai_prose
 
-    _major_section(console, "AI-Assisted Interpretation")
-    console.print(
-        Text.assemble(f"Model: {result.model} | AI status: ", _status(result.status.value))
-    )
-    if result.status is not AIAnalysisStatus.SUCCESS or result.interpretation is None:
-        console.print(
-            Text(
-                f"AI assistance {result.status.value}: "
-                f"{result.error_message or 'No validated interpretation.'} "
-                "Deterministic scan completed normally."
+    _major_section(console, "AI-Assisted Summary")
+    if result.status is AIAnalysisStatus.SUCCESS and result.interpretation is not None:
+        interpretation = result.interpretation
+        summary = visible_ai_prose(
+            result, "summary_interpretation", 0, "text", interpretation.summary_interpretation.text
+        )
+        shown = {" ".join(summary.casefold().split())}
+        if summary:
+            console.print(Text(summary))
+        operations = {item.operation: item for item in result.references.operations}
+        context_order = {reference: index for index, reference in enumerate(operations)}
+        names = Counter((item.kind.value, item.name) for item in operations.values())
+        observations = [
+            (
+                "operation_interpretations",
+                index,
+                item.operation,
+                item.interpretation,
+                item.manual_follow_up,
             )
+            for index, item in enumerate(interpretation.operation_interpretations)
+        ]
+        fact_operations = {
+            fact.security_fact_ref: f"{fact.endpoint}/{fact.kind}/{fact.name}"
+            for fact in result.references.security_facts
+            if fact.endpoint and fact.kind and fact.name
+        }
+        for index, item in enumerate(interpretation.review_insights):
+            references = set(item.operations)
+            fact_refs = {fact_operations.get(ref, "") for ref in item.security_facts}
+            references.update(fact_refs - {""} if references else fact_refs)
+            if len(references) == 1 and (reference := next(iter(references))):
+                observations.append(
+                    (
+                        "review_insights",
+                        index,
+                        reference,
+                        item.interpretation,
+                        item.manual_follow_up,
+                    )
+                )
+        ranked = sorted(
+            observations,
+            key=lambda entry: (
+                (PRIORITY_RANK[op.priority], context_order[entry[2]])
+                if (op := operations.get(entry[2]))
+                else (len(PRIORITY_RANK), len(context_order))
+            ),
         )
-        return
-    interpretation = result.interpretation
+        shown_operations: set[str] = set()
+        for section, index, reference, interpretation_text, follow_up in ranked:
+            if reference in shown_operations:
+                continue
+            endpoint, _, operation_label = reference.partition("/")
+            kind, _, name = operation_label.partition("/")
+            if not name:
+                continue
+            paragraphs = []
+            for field, value in (
+                ("interpretation", interpretation_text),
+                ("manual_follow_up", follow_up),
+            ):
+                text = visible_ai_prose(result, section, index, field, value)
+                normalized = " ".join(text.casefold().split())
+                if text and normalized not in shown:
+                    paragraphs.append(text)
+                    shown.add(normalized)
+            if not paragraphs:
+                continue
+            label = f"{kind.title()}: {name}"
+            if names[kind, name] > 1:
+                label += f" (Endpoint {endpoint.removeprefix('endpoint_')})"
+            console.print()
+            console.print(Text(label, style="gql.operation"))
+            for paragraph in paragraphs:
+                console.print(Text(paragraph))
+            shown_operations.add(reference)
+            if len(shown_operations) == 3:
+                break
+        if not (summary or shown_operations):
+            for title, entries in interpretation_sections(result):
+                if entries:
+                    _section(console, title)
+                    for entry in entries:
+                        if entry.title:
+                            style = (
+                                "gql.operation" if title == "Operation Analysis" else "gql.heading"
+                            )
+                            console.print(Text(entry.title, style=style))
+                        for paragraph in entry.paragraphs:
+                            console.print(Text(paragraph))
+        if shown_operations or summary:
+            console.print()
+    elif result.unstructured_text is not None:
+        _section(console, "Unstructured AI response")
+        text = visible_ai_prose(result, "unstructured", 0, "text", result.unstructured_text)
+        console.print(Text(text))
+        console.print()
+    else:
+        console.print(Text(result.error_message or "No usable AI interpretation."))
     console.print(
-        "AI-generated interpretation is advisory and requires manual validation; "
-        "it is not a Finding or vulnerability confirmation.",
-        style="gql.secondary",
-    )
-    _render_ai_quality(console, result, verbose=False)
-    metadata = result.context_metadata
-    if metadata.context_truncated:
-        console.print(
-            f"AI context truncated: {metadata.operations_omitted} operations and "
-            f"{metadata.security_facts_omitted} security facts omitted.",
-            style="gql.warning",
+        Text.assemble(
+            f"Model: {result.model} | AI status: ",
+            _status(result.status.value)
+            if result.status in {AIAnalysisStatus.SUCCESS, AIAnalysisStatus.UNSTRUCTURED}
+            else status_text(result.status.value),
         )
-    _section(console, "Interpretive Summary")
-    console.print(Text(prose_label(interpretation.summary_interpretation.text)))
-    insights = interpretation.review_insights
-    if insights:
-        _section(console, "Cross-Operation Review Themes")
-        for index, insight in enumerate(insights[:DEFAULT_MAX_AI_INSIGHTS]):
-            if index:
-                console.print()
-            labels = tuple(operation_label(result, ref) for ref in insight.operations)
-            console.print(Text("; ".join((*labels, *insight.security_facts))), style="gql.metadata")
-            console.print(Text(prose_label(insight.interpretation)))
-            console.print(Text("Manual follow-up: " + prose_label(insight.manual_follow_up)))
-    if interpretation.limitations:
-        _section(console, "Limitations")
-        for limitation in interpretation.limitations[:DEFAULT_MAX_AI_INSIGHTS]:
-            console.print(Text(prose_label(limitation.text)))
-    hidden = (
-        max(0, len(insights) - DEFAULT_MAX_AI_INSIGHTS)
-        + (0 if operations_in_review else len(interpretation.operation_interpretations))
-        + max(0, len(interpretation.limitations) - DEFAULT_MAX_AI_INSIGHTS)
     )
-    if hidden:
+    if result.interpretation is not None or result.unstructured_text is not None:
         console.print(
-            f"{hidden} additional AI entries available with --verbose or a report.",
+            "Advisory AI interpretation. Verify against deterministic evidence.",
             style="gql.secondary",
         )
 

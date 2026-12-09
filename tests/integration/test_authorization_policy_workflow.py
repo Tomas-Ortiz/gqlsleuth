@@ -232,7 +232,7 @@ def test_ai_context_and_one_call_unchanged(controlled, monkeypatch):
         return None
 
     monkeypatch.setattr(cli, "interpret_completed_scan", interpret)
-    monkeypatch.setattr(cli, "render_ai", lambda *args, **kwargs: None)
+    monkeypatch.setattr("gqlsleuth.presentation.completed.render_ai", lambda *args, **kwargs: None)
     args = ["scan", TARGET, "--object-auth-review", "--object-auth-case", "order:id=100", "--ai"]
     assert CliRunner().invoke(cli.app, args).exit_code == 0
     assert (

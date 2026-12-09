@@ -12,6 +12,7 @@ from rich.console import Console
 
 from fixtures.ai_response import security_answer_fields
 from fixtures.cli_output import plain_cli_output
+from fixtures.progressive_introspection import mock_recovery
 from gqlsleuth.ai.context import build_ai_context, serialize_context
 from gqlsleuth.ai.models import AIAnalysisStatus, AIInterpretationResult, AIReferenceProjection
 from gqlsleuth.ai.prompt import execution_summary, validate_interpretation
@@ -20,12 +21,12 @@ from gqlsleuth.application.active_execution import (
     execute_selected_mutations,
     prepare_active_mutations,
 )
+from gqlsleuth.application.safe_execution import run_safe_execution_scan
 from gqlsleuth.domain.models import ScanMode
 from gqlsleuth.infrastructure.http import HttpClient
 from gqlsleuth.infrastructure.ollama import OllamaClient
 from gqlsleuth.presentation.completed import render_completed_assessment
-from gqlsleuth.presentation.console import CONSOLE_THEME, render_ai
-from gqlsleuth.presentation.recovery import RecoveryPresentation
+from gqlsleuth.presentation.console import CONSOLE_THEME
 from gqlsleuth.presentation.responses import compact_mutation_body
 from gqlsleuth.reporting.builder import build_report
 from gqlsleuth.reporting.models import ReportFormat
@@ -74,8 +75,6 @@ def capture(scan, ai=None, *, verbose=False, width=80, terminal=False):
         legacy_windows=False,
     )
     render_completed_assessment(console, scan, verbose=verbose, ai_result=ai)
-    if ai:
-        render_ai(console, ai, verbose=verbose, include_operations=False)
     return plain_cli_output(stream.getvalue())
 
 
@@ -96,10 +95,13 @@ def test_summaries_and_unified_review_are_human_only(prepared, monkeypatch, verb
     output = capture(scan, ai, verbose=verbose, width=width)
     assert "EXECUTIVE SCAN SUMMARY" not in output
     assert "Total type count" not in output and "Query field count" not in output
-    assert "OPERATION REVIEW" in output and "OPERATION ANALYSIS" not in output
+    assert ("OPERATION REVIEW" in output) is verbose
+    assert ("OPERATION INTERPRETATIONS" in output) is verbose
     assert "Attempted: Yes" not in output
     assert "4 additional AI entries" not in output
-    assert "Query: user" in output and "Mutation: user" in output
+    inventory = output.split("DISCOVERED OPERATIONS", 1)[1].split("SECURITY ASSESSMENT", 1)[0]
+    assert "Query user" in " ".join(inventory.split())
+    assert "Mutation user" in " ".join(inventory.split())
     assert max(map(len, output.splitlines())) <= width
     assert "\x1b" not in output
     for format in (ReportFormat.MARKDOWN, ReportFormat.HTML):
@@ -112,6 +114,54 @@ def test_summaries_and_unified_review_are_human_only(prepared, monkeypatch, verb
     assert json.loads(canonical)["summary"] == report.summary
     assert render_report(report, ReportFormat.JSON) == canonical
     assert scan == before and serialize_context(context) == serialized
+
+
+def test_verbose_operation_interpretations_are_complete_and_separate(prepared):
+    scan, context, ai = prepared
+    payload = security_answer_fields(context)
+    operations = payload["operation_interpretations"]
+    assert len(operations) == 4
+    for index, item in enumerate(operations, start=1):
+        item["interpretation"] = f"Advisory claim {index} says the operation succeeded."
+        item["manual_follow_up"] = f"Manual review instruction {index}."
+    del operations[-1]["interpretation"]
+    ai = replace(ai, interpretation=validate_interpretation(json.dumps(payload), context))
+
+    output = " ".join(capture(scan, ai, verbose=True, width=140).split())
+    review = output.split("OPERATION REVIEW", 1)[1].split("EXECUTION RESULTS", 1)[0]
+    assert all(label in review for label in ("Review interest", "Execution", "Categories"))
+    assert "Deterministic review:" in review
+    assert "Advisory claim" not in review and "Manual review instruction" not in review
+    section = output.split("AI-ASSISTED INTERPRETATION", 1)[1]
+    summary, details = section.split("OPERATION INTERPRETATIONS", 1)
+    assert "INTERPRETIVE SUMMARY" in summary
+    details = details.split("AI GENERATION METADATA", 1)[0]
+    for item, next_item in zip(operations, [*operations[1:], None], strict=True):
+        _, kind, name = item["operation"].split("/")
+        detail = details.split(f"{kind.title()}: {name} Review interest:", 1)[1]
+        if next_item:
+            _, next_kind, next_name = next_item["operation"].split("/")
+            detail = detail.split(f"{next_kind.title()}: {next_name} Review interest:", 1)[0]
+        for field in ("interpretation", "manual_follow_up"):
+            if prose := item.get(field):
+                assert prose in detail and output.count(prose) == 1
+
+    compact = " ".join(capture(scan, ai).split()).split("AI-ASSISTED SUMMARY", 1)[1]
+    assert compact.count("Manual review instruction") == 3
+    assert "OPERATION INTERPRETATIONS" not in compact
+
+
+def test_verbose_summary_without_operation_interpretations_has_no_empty_subsection(prepared):
+    scan, context, ai = prepared
+    payload = security_answer_fields(context)
+    payload["operation_interpretations"] = []
+    ai = replace(ai, interpretation=validate_interpretation(json.dumps(payload), context))
+
+    output = capture(scan, ai, verbose=True)
+    assert "OPERATION REVIEW" in output and "Deterministic review:" in output
+    assert "INTERPRETIVE SUMMARY" in output and "AI GENERATION METADATA" in output
+    assert "OPERATION INTERPRETATIONS" not in output
+    assert "No AI operation entry" not in output
 
 
 def test_join_requires_endpoint_kind_and_name_and_preserves_unmatched(prepared):
@@ -174,7 +224,7 @@ def test_deterministic_review_survives_ai_state(prepared, state):
         assert not any("AI " in p for e in review.entries for p in e.paragraphs)
     elif state == "withheld":
         prose = " ".join(p for e in review.entries for p in e.paragraphs)
-        assert "Withheld — unsupported by supplied facts" in prose
+        assert "Withheld —" not in prose
         assert "lacks authorization" not in prose
         assert ai.interpretation.operation_interpretations[0].manual_follow_up in prose
 
@@ -195,32 +245,19 @@ def test_review_caps_and_structural_candidates_remain_accessible(prepared):
     assert structural.entries
 
 
-def test_progressive_diagnostics_are_verbose_but_partial_warning_is_compact(prepared, monkeypatch):
-    scan, _, _ = prepared
-    report = build_report(scan)
-    endpoint = next(e for e in report.endpoints if e.schema_summary)
-    endpoint = replace(
-        endpoint,
-        schema_retrieval_status="partial",
-        schema_retrieval_summary="PROGRESSIVE — PARTIAL",
-        recovery=RecoveryPresentation(
-            (
-                ("Recovery method", "PROGRESSIVE"),
-                ("Requests", "18"),
-                ("Last query shape", "directives"),
-            ),
-            ("Request budget stopped incomplete recovery.",),
-            (),
-        ),
+def test_progressive_diagnostics_are_verbose_but_partial_warning_is_compact(monkeypatch):
+    handler, _, _ = mock_recovery(
+        "type Query { user: User } type User { id: ID! related: [[User!]!]! }",
+        depth=3,
     )
-    report = replace(report, endpoints=(endpoint,))
-    monkeypatch.setattr("gqlsleuth.presentation.completed.build_report", lambda *a, **kw: report)
+    monkeypatch.setattr("httpx._client.HTTPTransport", lambda **_: httpx.MockTransport(handler))
+    scan = run_safe_execution_scan("https://example.com/graphql")
     compact = capture(scan)
     detail = capture(scan, verbose=True)
     assert "PROGRESSIVE" in compact and "PARTIAL" in compact
     assert "coverage may be incomplete" in " ".join(compact.split())
     assert "Last query shape" not in compact and "Recovery method" not in compact
-    assert "Last query shape" in detail and "directives" in detail
+    assert "Last query shape" in detail and "Recovery method" in detail
 
 
 def test_two_endpoint_ai_entries_are_never_interchanged(prepared):

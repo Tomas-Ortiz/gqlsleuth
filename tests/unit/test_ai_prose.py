@@ -17,7 +17,6 @@ from gqlsleuth.ai.prompt import (
     collect_interpretation_quality_warnings,
     validate_interpretation,
 )
-from gqlsleuth.ai.quality import INCOMPLETE_PROSE
 from gqlsleuth.application.ai_assistance import interpret_completed_scan
 from gqlsleuth.domain.models import ScanMode
 from gqlsleuth.infrastructure.ollama import OllamaClient
@@ -229,14 +228,14 @@ def test_four_complete_short_sentences_are_a_generation_preference_not_a_parser(
 
 
 @pytest.mark.parametrize(
-    "text,code",
+    "text,_code",
     [
         ("The target appears secure.", "unsupported_security_assurance"),
         ("The scan also did not cover", "incomplete_security_summary"),
         ("No security facts were observed.", "false_absence_claim"),
     ],
 )
-def test_prose_failure_is_nonfatal_single_inference_and_preserves_scan(completed, text, code):
+def test_imperfect_prose_is_retained_after_one_inference(completed, text, _code):
     before = deepcopy(completed)
     context = build_ai_context(completed)
     calls = []
@@ -256,17 +255,10 @@ def test_prose_failure_is_nonfatal_single_inference_and_preserves_scan(completed
         completed, client=OllamaClient(transport=httpx.MockTransport(respond))
     )
     assert result.status is AIAnalysisStatus.SUCCESS and result.error_code is None
-    assert code in result.quality_warnings
-    assert result.validation_failures == ()
+    assert result.quality_warnings == () and result.validation_failures == ()
     assert len(calls) == 1
-    if code.startswith("incomplete_"):
-        assert result.interpretation.summary_interpretation.text == INCOMPLETE_PROSE
-        assert text not in result.interpretation.model_dump_json()
-    else:
-        assert text not in result.interpretation.model_dump_json()
-        assert result.interpretation.summary_interpretation.text.startswith("AI text withheld:")
+    assert result.interpretation.summary_interpretation.text == text
     assert completed == before and completed.evidence == before.evidence
-    assert text not in str(result.quality_warnings)
 
 
 @pytest.fixture

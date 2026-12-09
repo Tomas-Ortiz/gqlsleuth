@@ -81,7 +81,7 @@ def test_endpoint_group_spacing_and_major_rule(width):
         AssessmentItem("Schema", name, "REVIEW", "Manual review", endpoint)
         for name, endpoint in (("first", ENDPOINT), ("second", OTHER))
     )
-    text = capture(_items, "Prioritized Review", items, None, width=width)
+    text = capture(_items, "Prioritized Review", items, None, width=width, explain=True)
     assert " ".join(PRIORITIZED_REVIEW_NOTICE.split()) in " ".join(text.split())
     assert re.search(r"\n\nEndpoint:.*?\n\n", text, re.S)
     assert text.index("PRIORITIZED REVIEW") < text.index("Endpoint:") < text.index("first")
@@ -132,7 +132,7 @@ def test_operation_execution_request_response_boundaries(readable, width):
 def test_completed_console_separates_major_groups_only(readable, verbose):
     safe, _, _ = readable
     text = capture(render_completed_assessment, safe, verbose=verbose)
-    assert "GRAPHQL OVERVIEW" in text and "SECURITY VALIDATION" in text
+    assert "GRAPHQL OVERVIEW" in text and "SECURITY ASSESSMENT" in text
     assert "\n\n\n" not in text
     assert "REQUEST" in text if verbose else "REQUEST" not in text
     assert "Execution outcomes" not in text  # Synthetic fixture prose is not global help.

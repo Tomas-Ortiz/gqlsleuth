@@ -109,7 +109,13 @@ def test_console_terminology_without_selection_or_data_changes(review_state, mon
     text = " ".join(output.getvalue().split())
     assert f"Prioritized review items {expected_count}" in text
     assert "PRIORITIZED REVIEW" in text
-    assert PRIORITIZED_REVIEW_NOTICE in text
+    if report.review_candidates:
+        shortlist = text.split("PRIORITIZED REVIEW", 1)[1]
+        shortlist = shortlist.split("OPERATION REVIEW", 1)[0].split("EXECUTION RESULTS", 1)[0]
+        assert shortlist.count("query operation0") == 1
+        assert "access and input handling" in shortlist
+        assert "CRITICAL review interest" not in shortlist
+    assert (PRIORITIZED_REVIEW_NOTICE in text) is verbose
     assert "Manual review candidates" not in text
     assert "Security Review Candidates" not in text
     if verbose:

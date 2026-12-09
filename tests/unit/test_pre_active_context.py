@@ -44,10 +44,10 @@ def test_pre_active_context_uses_existing_surface_facts_without_work(
     text = plain_cli_output(stream.getvalue(), normalize_whitespace=True)
     assert "GraphQL endpoint:" in text
     assert "Queries 1" in text and "Mutations 1" in text and "Subscriptions 1" in text
-    assert "Mutations, Query-Shape, Query-Depth" in text
-    assert "ACTIVE validation has not run" in text
+    assert "DISCOVERED OPERATIONS" in text
+    assert all(name in text for name in ("users", "createUser", "updates"))
     assert "GQLSLEUTH ASSESSMENT" not in text
-    assert len(stream.getvalue().splitlines()) < 23
+    assert max(map(len, stream.getvalue().splitlines())) <= width
     assert safe == before and requests == before_requests
 
 
@@ -82,8 +82,8 @@ def test_context_lists_only_confirmed_probable_endpoints_in_order(phase_ten_scan
     assert "GraphQL endpoint: " + second_url in text
     assert text.index(first.candidate_url) < text.index(second_url)
     assert omitted_url not in text and not_detected_url not in text
-    assert "Queries Not available" in text
-    assert "Operation counts require a parsed schema" in text
+    assert "Operation counts Not available" in text
+    assert "Queries 0" not in text and "Mutations 0" not in text
 
 
 def test_context_does_not_invent_an_endpoint(phase_ten_scan):
@@ -128,12 +128,10 @@ def test_blocked_schema_preserves_enabled_probe_and_unavailable_counts(phase_ten
         Console(file=stream, theme=CONSOLE_THEME),
         safe,
         requested_groups=("IDOR / BOLA",),
-        include_standard_stages=False,
     )
     text = plain_cli_output(stream.getvalue(), normalize_whitespace=True)
     assert "Introspection ENABLED" in text and "Schema retrieval BLOCKED" in text
-    for label in ("Queries", "Mutations", "Subscriptions"):
-        assert label + " Not available" in text
+    assert "Operation counts Not available" in text
     assert "Requested ACTIVE groups: IDOR / BOLA" in text
     assert "Surface-supported ACTIVE groups" not in text
 

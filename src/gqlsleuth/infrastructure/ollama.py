@@ -18,6 +18,7 @@ from gqlsleuth.ai.models import (
     AIValidationError,
 )
 from gqlsleuth.ai.prompt import build_response_schema, build_system_prompt, validate_interpretation
+from gqlsleuth.ai.prose_entries import prose_entries
 from gqlsleuth.ai.regeneration import corrective_instruction
 from gqlsleuth.graphql.response_json import decode_response_json, response_json_object
 
@@ -80,7 +81,7 @@ class OllamaClient:
         validation_codes: tuple[str, ...] = (),
         attempt: int = 1,
         on_usage: Callable[[AIProviderUsage], None] | None = None,
-    ) -> AIInterpretation:
+    ) -> AIInterpretation | str:
         serialized = serialize_context(context)
         if len(serialized.encode("utf-8")) > MAX_CONTEXT_BYTES:
             raise AIServiceError(
@@ -140,15 +141,7 @@ class OllamaClient:
                 )
                 if on_usage:
                     on_usage(usage)
-                # Explicit provider length termination takes precedence over parsing the
-                # generated content, even if its truncated payload happens to be valid JSON.
-                if usage.done_reason == "length":
-                    raise AIServiceError(
-                        AIAnalysisStatus.INVALID_RESPONSE,
-                        "output_token_limit_reached",
-                        "Local Ollama reached the output generation limit.",
-                    )
-            if not isinstance(envelope, dict) or envelope.get("done") is not True:
+            if not isinstance(envelope, dict) or not isinstance(envelope.get("done"), bool):
                 raise ValueError("Incomplete Ollama response.")
             if envelope.get("model") != DEFAULT_AI_MODEL or envelope.get("error"):
                 raise ValueError("Unexpected Ollama model or error.")
@@ -162,9 +155,27 @@ class OllamaClient:
             content = message.get("content")
             if not isinstance(content, str):
                 raise ValueError("Missing or incomplete final answer.")
-            # Apart from the allowlisted counters above, ignore provider metadata and
-            # thinking. Never retain the raw envelope.
-            return validate_interpretation(content, context)
+            # Inspect the assistant's final message only. The envelope and reasoning are separate.
+            if content.lstrip().startswith("<think>"):
+                _, _, content = content.partition("</think>")
+                content = content.lstrip()
+            try:
+                interpretation = validate_interpretation(content, context)
+            except AIValidationError:
+                if content.strip() not in {"null", "true", "false"} and any(
+                    char.isalnum() for char in content
+                ):
+                    return content
+            else:
+                if any(text.strip() for text, _, _ in prose_entries(interpretation)):
+                    return interpretation
+            if usage.done_reason == "length":
+                raise AIServiceError(
+                    AIAnalysisStatus.INVALID_RESPONSE,
+                    "output_token_limit_reached",
+                    "Local Ollama reached its output limit without returning readable text.",
+                )
+            raise ValueError("No readable Ollama answer.")
         except (httpx.ConnectError, httpx.ConnectTimeout) as error:
             raise AIServiceError(
                 AIAnalysisStatus.UNAVAILABLE,
@@ -182,17 +193,11 @@ class OllamaClient:
                 "transport_failed",
                 "Local Ollama request failed or the service became unavailable during inference.",
             ) from error
-        except AIValidationError as error:
-            raise AIServiceError(
-                AIAnalysisStatus.INVALID_RESPONSE,
-                error.code,
-                "Local Ollama returned an invalid structured interpretation.",
-            ) from error
         except (ValueError, RecursionError) as error:
             raise AIServiceError(
                 AIAnalysisStatus.INVALID_RESPONSE,
                 "invalid_response",
-                "Local Ollama returned an invalid structured interpretation.",
+                "Local Ollama did not return a usable assistant reply.",
             ) from error
 
 

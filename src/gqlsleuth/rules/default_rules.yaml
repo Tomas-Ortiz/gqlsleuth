@@ -7,7 +7,7 @@ thresholds:
 rules:
   - id: authentication
     category: authentication
-    keywords: [auth, authenticate, login, logout, signin, signup]
+    keywords: [auth, authenticate, login, logout, signin, signup, log in, log out, sign in, sign up, sign out]
     surfaces: [primary, input]
     weight: 3
     reason: Authentication-related terminology.
@@ -23,6 +23,12 @@ rules:
     surfaces: [primary, input]
     weight: 2
     reason: User or account-management terminology.
+  - id: scoped_user_inventory
+    category: user_management
+    keywords: [company users, organization users, tenant users, users from company, users from organization, users from tenant]
+    surfaces: [primary]
+    weight: 1
+    reason: User inventory explicitly scoped to an organization or tenant.
   - id: administrative_functionality
     category: administrative_functionality
     keywords: [admin, administrator, superuser]
@@ -136,7 +142,7 @@ rules:
     reason: Search-related terminology.
   - id: reporting
     category: reporting
-    keywords: [report, analytics, audit, export]
+    keywords: [report, analytics, audit, audits, export]
     surfaces: [primary, input, output]
     weight: 2
     reason: Reporting or export terminology.

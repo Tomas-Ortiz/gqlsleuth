@@ -295,7 +295,7 @@ def test_custom_ai_timeout_failure_keeps_scan_and_reports(configured_cli, monkey
     assert result.exit_code == 0, result.exception
     assert len(calls) == 1 and configured_cli[0]
     assert "Local Ollama inference timed out." in result.output
-    assert "Deterministic scan completed normally" in " ".join(result.output.split())
+    assert "SECURITY ASSESSMENT" in result.output
     assert "PRIVATE_TIMEOUT_DETAIL" not in result.output
     paths = list((tmp_path / "gqlsleuth-reports").iterdir())
     assert len(paths) == 3

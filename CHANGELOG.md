@@ -4,6 +4,35 @@ User-visible changes are recorded here. A prepared release entry does not imply 
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-03
+
+### Changed
+
+- SAFE and ACTIVE share one overview and a complete root-operation inventory. ACTIVE displays
+  exact documents and variables for the selected Mutation batch before its default-NO confirmation.
+- Executed Mutations display the observed response body within terminal size limits, with HTTP
+  status and execution classification. Reports retain the original evidence.
+- Interactive SAFE and ACTIVE scans can inspect retained Query responses by name or number
+  without sending another request. The single operation inventory provides stable Query,
+  Mutation and Subscription IDs. The compact review shortlist groups actionable observations.
+- AI displays readable advisory replies without semantic withholding. Partial structured replies
+  retain their available sections. Readable replies that fail parsing use a labeled unstructured
+  fallback. Only technical failures can trigger retries, up to three total attempts.
+- Context selection weighs deterministic interest and scoped evidence. Known operation references
+  resolve to readable names. Default and verbose Prioritized Review use the same actionable focuses.
+- Default output summarizes material assessment information and advisory AI guidance.
+  Verbose output includes capability details, review rationale and AI validation diagnostics.
+
+### Fixed
+
+- Scan diagnostics distinguish observed TLS, network, HTTP and GraphQL failures.
+- Generic ACTIVE safety blocks specific maintenance and bulk Mutation names. Query-Shape
+  excludes authentication, administrative and debugging operations and prefers simpler retained Queries.
+- Mutation responses that report missing resolver arguments show relevant declarations from the
+  retained schema.
+- Review interest recognizes scoped user listings and auditing while limiting broad financial
+  output matches.
+
 ## [1.1.0] - 2026-11-30
 
 ### Changed

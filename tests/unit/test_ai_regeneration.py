@@ -50,23 +50,51 @@ def envelope(content):
     return {"model": "qwen3:8b", "done": True, "message": {"role": "assistant", "content": content}}
 
 
-@pytest.mark.parametrize("invalid_count", [0, 1, 5, 9, 10])
+def test_useful_partial_reply_is_accepted_without_regeneration(scan):
+    context = build_ai_context(scan)
+    good = answer(context)
+    operation = good["operation_interpretations"][0]
+    operation["interpretation"] = "This operation may warrant manual authorization review."
+    del operation["manual_follow_up"]
+    good["operation_interpretations"] = [operation]
+    del good["review_insights"], good["limitations"]
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json=envelope(json.dumps(good)))
+
+    result = interpret_completed_scan(
+        scan, client=OllamaClient(transport=httpx.MockTransport(handler))
+    )
+    assert result.status is AIAnalysisStatus.SUCCESS
+    assert result.attempt_count == len(seen) == 1 and not result.validation_failures
+    assert len(result.interpretation.operation_interpretations) == 1
+    assert (
+        result.interpretation.operation_interpretations[0].interpretation
+        == operation["interpretation"]
+    )
+    assert result.interpretation.operation_interpretations[0].manual_follow_up == ""
+    assert build_report(scan).summary == build_report(scan, ai_interpretation=result).summary
+
+
+@pytest.mark.parametrize("invalid_count", [0, 1, 2, 3, 5])
 def test_bounded_regeneration_same_context_final_only_and_reports(scan, invalid_count, monkeypatch):
-    assert MAX_AI_ATTEMPTS == 10
+    assert MAX_AI_ATTEMPTS == 3
     context = build_ai_context(scan)
     before = deepcopy(scan)
     requests = []
     progress = []
-    bad = answer(context)
-    bad["extra"] = "REJECTED_PROSE_CANARY"
     good = answer(context)
 
     def handler(request):
         assert request.url.host == "127.0.0.1"
         assert request.extensions["timeout"]["read"] == 77
         requests.append(json.loads(request.content))
-        reply = bad if len(requests) <= invalid_count else good
-        return httpx.Response(200, json=envelope(json.dumps(reply)))
+        content = "" if len(requests) <= invalid_count else json.dumps(good)
+        reply = envelope(content)
+        reply["message"]["thinking"] = "REJECTED_PROSE_CANARY"
+        return httpx.Response(200, json=reply)
 
     monkeypatch.setattr(HttpClient, "send", lambda *a, **k: pytest.fail("Extra target request"))
     result = interpret_completed_scan(
@@ -76,7 +104,7 @@ def test_bounded_regeneration_same_context_final_only_and_reports(scan, invalid_
     )
     attempts = min(invalid_count + 1, MAX_AI_ATTEMPTS)
     assert len(requests) == result.attempt_count == attempts
-    assert result.validation_failures == ("invalid_schema",) * invalid_count
+    assert result.validation_failures == ("invalid_response",) * min(invalid_count, MAX_AI_ATTEMPTS)
     assert scan == before and scan.evidence == before.evidence
     assert all(p["messages"][1]["content"] == serialize_context(context) for p in requests)
     assert all(p["format"] == requests[0]["format"] for p in requests)
@@ -91,10 +119,10 @@ def test_bounded_regeneration_same_context_final_only_and_reports(scan, invalid_
         for n in range(1, attempts + 1)
         for pair in [(n, "started"), (n, "rejected" if n <= invalid_count else "accepted")]
     ]
-    if invalid_count == MAX_AI_ATTEMPTS:
+    if invalid_count >= MAX_AI_ATTEMPTS:
         assert result.status is AIAnalysisStatus.INVALID_RESPONSE
         assert result.interpretation is None
-        assert "after 10 attempts" in result.error_message
+        assert "after 3 attempts" in result.error_message
     else:
         assert result.status is AIAnalysisStatus.SUCCESS
         assert (
@@ -114,14 +142,13 @@ def test_bounded_regeneration_same_context_final_only_and_reports(scan, invalid_
 @pytest.mark.parametrize(
     "code,phrase",
     [
-        ("incomplete_operation_interpretation_set", "exactly one interpretation"),
+        ("duplicate_operation_reference", "at most once"),
         ("invalid_json", "complete JSON"),
         ("invalid_schema", "field types"),
         ("invalid_response", "complete JSON"),
         ("unknown_operation_reference", "exact supplied references"),
         ("invalid_security_references", "exact supplied references"),
         ("missing_summary_references", "exact supplied references"),
-        ("incomplete_operation_interpretation_set", "every supplied operation"),
         ("insufficient_insight_references", "two or three distinct"),
         ("output_token_limit_reached", "output generation limit"),
     ],
@@ -188,7 +215,7 @@ def test_interrupt_never_starts_another_attempt(scan, interrupt_at):
         calls.append(request)
         if len(calls) == interrupt_at:
             raise KeyboardInterrupt
-        return httpx.Response(200, json=envelope("not json"))
+        return httpx.Response(200, json=envelope(""))
 
     with pytest.raises(KeyboardInterrupt):
         interpret_completed_scan(scan, client=OllamaClient(transport=httpx.MockTransport(handler)))
@@ -202,16 +229,8 @@ def test_invalid_configuration_never_attempts(scan, timeout):
     assert result.validation_failures == ()
 
 
-@pytest.mark.parametrize(
-    "failure,code",
-    [
-        ("json", "invalid_json"),
-        ("schema", "invalid_schema"),
-        ("reference", "unknown_operation_reference"),
-        ("execution", "incomplete_operation_interpretation_set"),
-    ],
-)
-def test_real_content_validation_drives_correction_then_success(scan, failure, code):
+@pytest.mark.parametrize("failure", ["json", "schema", "reference", "duplicate"])
+def test_readable_structural_failures_return_unstructured_without_retry(scan, failure):
     context = build_ai_context(scan)
     good = answer(context)
     invalid = deepcopy(good)
@@ -221,8 +240,8 @@ def test_real_content_validation_drives_correction_then_success(scan, failure, c
         invalid["summary_interpretation"]["references"] = reference_items(
             ["endpoint_1/query/invented"]
         )
-    elif failure == "execution":
-        invalid["operation_interpretations"].pop()
+    elif failure == "duplicate":
+        invalid["operation_interpretations"][1] = invalid["operation_interpretations"][0]
     calls = []
 
     def handler(request):
@@ -235,10 +254,13 @@ def test_real_content_validation_drives_correction_then_success(scan, failure, c
     result = interpret_completed_scan(
         scan, client=OllamaClient(transport=httpx.MockTransport(handler))
     )
-    assert result.status is AIAnalysisStatus.SUCCESS and result.attempt_count == 2
-    assert result.validation_failures == (code,)
-    assert calls[1]["messages"][0]["content"].endswith(corrective_instruction(code, 2))
-    assert "PRIVATE_CANARY" not in json.dumps(calls[1])
+    assert result.status is AIAnalysisStatus.UNSTRUCTURED and result.attempt_count == 1
+    assert result.validation_failures == ()
+    assert result.interpretation is None
+    assert result.unstructured_text == (
+        "not JSON PRIVATE_CANARY" if failure == "json" else json.dumps(invalid)
+    )
+    assert len(calls) == 1 and "PRIVATE_CANARY" not in json.dumps(calls[0])
 
 
 def test_transport_failure_during_regeneration_stops_immediately(scan):
@@ -247,7 +269,7 @@ def test_transport_failure_during_regeneration_stops_immediately(scan):
     def handler(request):
         calls.append(request)
         if len(calls) == 1:
-            return httpx.Response(200, json=envelope("not JSON"))
+            return httpx.Response(200, json=envelope(""))
         raise httpx.ReadError("PRIVATE_CANARY", request=request)
 
     result = interpret_completed_scan(
@@ -255,7 +277,7 @@ def test_transport_failure_during_regeneration_stops_immediately(scan):
     )
     assert result.status is AIAnalysisStatus.UNAVAILABLE and result.attempt_count == 2
     assert result.error_code == "transport_failed"
-    assert result.validation_failures == ("invalid_json",)
+    assert result.validation_failures == ("invalid_response",)
     assert result.interpretation is None and len(calls) == 2
 
 
@@ -278,33 +300,22 @@ def test_unknown_validation_code_is_not_retried(scan):
 def test_distinct_corrections_accumulate_without_repeated_paragraphs(scan):
     context = build_ai_context(scan)
     good = answer(context)
-    codes = (
-        "invalid_schema",
-        "unknown_operation_reference",
-        "incomplete_operation_interpretation_set",
-        "incomplete_operation_interpretation_set",
-        "incomplete_operation_interpretation_set",
-    )
+    codes = ("invalid_response", "output_token_limit_reached")
     calls = []
 
     def handler(request):
         calls.append(json.loads(request.content))
-        reply = deepcopy(good)
-        if len(calls) <= len(codes):
-            code = codes[len(calls) - 1]
-            if code == "invalid_schema":
-                reply["extra"] = "REJECTED_CANARY"
-            elif code == "unknown_operation_reference":
-                reply["summary_interpretation"]["references"] = reference_items(["REJECTED_CANARY"])
-            else:
-                reply["operation_interpretations"].pop()
-        return httpx.Response(200, json=envelope(json.dumps(reply)))
+        reply = envelope("" if len(calls) <= len(codes) else json.dumps(good))
+        reply["message"]["thinking"] = "REJECTED_CANARY"
+        if len(calls) == 2:
+            reply["done_reason"] = "length"
+        return httpx.Response(200, json=reply)
 
     result = interpret_completed_scan(
         scan, client=OllamaClient(transport=httpx.MockTransport(handler))
     )
     assert result.status is AIAnalysisStatus.SUCCESS
-    assert result.attempt_count == len(calls) == 6
+    assert result.attempt_count == len(calls) == 3
     assert result.validation_failures == codes
     for attempt, request in enumerate(calls[1:], 2):
         distinct = tuple(dict.fromkeys(codes[: attempt - 1]))
@@ -313,6 +324,5 @@ def test_distinct_corrections_accumulate_without_repeated_paragraphs(scan):
         assert "REJECTED_CANARY" not in json.dumps(request)
         assert request["messages"][1] == calls[0]["messages"][1]
         assert request["format"] == calls[0]["format"]
-        assert prompt.count("Provide exactly one interpretation") == int(attempt >= 4)
-    assert len(calls[3]["messages"][0]["content"]) == len(calls[5]["messages"][0]["content"])
+        assert prompt.count("Use exactly the supplied structured schema") == 1
     assert corrective_instruction(("incomplete_prose", "PRIVATE_CANARY"), 2) is None

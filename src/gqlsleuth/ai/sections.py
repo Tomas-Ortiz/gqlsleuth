@@ -1,9 +1,10 @@
 """Shared interpretation presentation and application-owned reference metadata."""
 
+import re
+from collections import Counter
 from dataclasses import dataclass
 
 from gqlsleuth.ai.models import AIInterpretationResult
-from gqlsleuth.ai.quality import INCOMPLETE_PROSE, WITHHELD_PROSE
 from gqlsleuth.presentation.terminology import category_label
 
 QUALITY_WARNING_DESCRIPTIONS = {
@@ -202,16 +203,64 @@ def operation_label(result: AIInterpretationResult, reference: str) -> str:
     label = f"{operation.kind.value.title()}: {operation.name}"
     endpoints = {o.operation.split("/", 1)[0] for o in result.references.operations}
     if len(endpoints) > 1:
-        label += " (" + reference.split("/", 1)[0] + ")"
+        label += f" (Endpoint {reference.split('/', 1)[0].removeprefix('endpoint_')})"
     return label
 
 
-def prose_label(text: str) -> str:
-    """Shorten only application-owned markers; never edit retained model prose."""
-    return {
-        WITHHELD_PROSE: "Withheld — unsupported by supplied facts",
-        INCOMPLETE_PROSE: "Withheld — incomplete model text",
-    }.get(text, text)
+_PROSE_REFERENCE = re.compile(r"(?<![\w/])endpoint_\d+/(?:query|mutation)/[_A-Za-z]\w*(?![\w/])")
+_PROSE_FACT_REFERENCE = re.compile(r"(?<![\w/])SF[1-9]\d*(?![\w/])")
+_TERMINAL_CONTROLS = dict.fromkeys((*range(0, 9), *range(11, 32), *range(127, 160)))
+
+
+def visible_ai_prose(
+    result: AIInterpretationResult, section: str, index: int, field: str, text: str
+) -> str:
+    """Resolve known references for display and honor omissions recorded by older results."""
+    if not text.strip() or any(
+        (item.section, item.index, item.field) == (section, index, field)
+        for item in result.withheld_fields or ()
+    ):
+        return ""
+    text = text.translate(_TERMINAL_CONTROLS)
+    if not (_PROSE_REFERENCE.search(text) or _PROSE_FACT_REFERENCE.search(text)):
+        return text
+    names = {item.operation: item.name for item in result.references.operations}
+    name_counts = Counter(names.values())
+    for reference in dict.fromkeys(match[0] for match in _PROSE_REFERENCE.finditer(text)):
+        if reference not in names:
+            continue
+        endpoint, _, _ = reference.split("/")
+        name = names[reference]
+        if name_counts[name] == 1:
+            text = re.sub(
+                rf"(?<!\w)({re.escape(name)}(?:\s+(?:query|mutation))?)\s+"
+                rf"\([`']?{re.escape(reference)}[`']?\)",
+                r"\1",
+                text,
+            )
+        else:
+            names[reference] = f"{name} (Endpoint {endpoint.removeprefix('endpoint_')})"
+    facts = result.references.security_facts
+    endpoints = {reference.split("/", 1)[0] for reference in names}
+    endpoints.update(fact.endpoint for fact in facts if fact.endpoint)
+    fact_labels: dict[str, str] = {}
+    for fact in facts:
+        if fact.security_fact_ref in name_counts:
+            continue
+        subject = category_label((fact.candidate_type or fact.capability).value).lower()
+        label = (
+            f"the {subject.removesuffix(' review')} review"
+            if fact.candidate_type
+            else f"the {subject} record"
+        )
+        if fact.name:
+            field_path = ".".join(fact.path) or fact.argument
+            label += f" for {fact.name}" + (f" ({field_path})" if field_path else "")
+        if fact.endpoint and len(endpoints) > 1:
+            label += f" on Endpoint {fact.endpoint.removeprefix('endpoint_')}"
+        fact_labels[fact.security_fact_ref] = label
+    text = _PROSE_FACT_REFERENCE.sub(lambda match: fact_labels.get(match[0], match[0]), text)
+    return _PROSE_REFERENCE.sub(lambda match: names.get(match[0], match[0]), text)
 
 
 @dataclass(frozen=True)
@@ -231,54 +280,60 @@ def interpretation_sections(
     if interpretation is None:
         return ()
     summary = interpretation.summary_interpretation
-    return (
-        (
-            "Interpretive Summary",
-            (
-                AIProseBlock(
-                    paragraphs=(prose_label(summary.text),),
-                    references=(*summary.operations, *summary.security_facts),
-                ),
-            ),
-        ),
-        (
-            "Operation Analysis",
-            tuple(
+    sections: list[tuple[str, list[AIProseBlock]]] = [
+        ("Interpretive Summary", []),
+        ("Operation Analysis", []),
+        ("Cross-Operation Review Themes", []),
+        ("Limitations", []),
+    ]
+    if text := visible_ai_prose(result, "summary_interpretation", 0, "text", summary.text):
+        sections[0][1].append(
+            AIProseBlock(
+                paragraphs=(text,), references=(*summary.operations, *summary.security_facts)
+            )
+        )
+    for index, item in enumerate(interpretation.operation_interpretations):
+        paragraphs = tuple(
+            prefix + text
+            for prefix, field, value in (
+                ("Interpretation: ", "interpretation", item.interpretation),
+                ("Manual follow-up: ", "manual_follow_up", item.manual_follow_up),
+            )
+            if (text := visible_ai_prose(result, "operation_interpretations", index, field, value))
+        )
+        if paragraphs:
+            sections[1][1].append(
                 AIProseBlock(
                     title=operation_label(result, item.operation),
                     details=operation_metadata(result, item.operation),
-                    paragraphs=(
-                        "Interpretation: " + prose_label(item.interpretation),
-                        "Manual follow-up: " + prose_label(item.manual_follow_up),
-                    ),
+                    paragraphs=paragraphs,
                     references=(item.operation,),
                 )
-                for item in interpretation.operation_interpretations
-            ),
-        ),
-        (
-            "Cross-Operation Review Themes",
-            tuple(
+            )
+    for index, insight in enumerate(interpretation.review_insights):
+        paragraphs = tuple(
+            prefix + text
+            for prefix, field, value in (
+                ("", "interpretation", insight.interpretation),
+                ("Manual follow-up: ", "manual_follow_up", insight.manual_follow_up),
+            )
+            if (text := visible_ai_prose(result, "review_insights", index, field, value))
+        )
+        if paragraphs:
+            sections[2][1].append(
                 AIProseBlock(
-                    title="; ".join(operation_label(result, ref) for ref in item.operations)
+                    title="; ".join(operation_label(result, ref) for ref in insight.operations)
                     or "Security-fact review",
-                    paragraphs=(
-                        prose_label(item.interpretation),
-                        "Manual follow-up: " + prose_label(item.manual_follow_up),
-                    ),
-                    references=(*item.operations, *item.security_facts),
+                    paragraphs=paragraphs,
+                    references=(*insight.operations, *insight.security_facts),
                 )
-                for item in interpretation.review_insights
-            ),
-        ),
-        (
-            "Limitations",
-            tuple(
+            )
+    for index, limitation in enumerate(interpretation.limitations):
+        if text := visible_ai_prose(result, "limitations", index, "text", limitation.text):
+            sections[3][1].append(
                 AIProseBlock(
-                    paragraphs=(prose_label(item.text),),
-                    references=(*item.operations, *item.security_facts),
+                    paragraphs=(text,),
+                    references=(*limitation.operations, *limitation.security_facts),
                 )
-                for item in interpretation.limitations
-            ),
-        ),
-    )
+            )
+    return tuple((title, tuple(blocks)) for title, blocks in sections)

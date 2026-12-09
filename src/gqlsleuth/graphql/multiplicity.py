@@ -8,6 +8,7 @@ from graphql import parse, print_ast
 from graphql.language.ast import FieldNode, NameNode, OperationDefinitionNode
 from pydantic import JsonValue
 
+from gqlsleuth.domain.analysis import OperationCategory
 from gqlsleuth.domain.exceptions import SafeExecutionValidationError
 from gqlsleuth.domain.execution import QueryExecutionStatus
 from gqlsleuth.domain.multiplicity import (
@@ -27,6 +28,20 @@ from gqlsleuth.graphql.safe_execution import (
 )
 
 ALIAS_NAMES = tuple(f"gqlsleuthAlias{index}" for index in range(1, ALIAS_COUNT + 1))
+_SENSITIVE_REPETITION = frozenset(
+    {
+        OperationCategory.AUTHENTICATION,
+        OperationCategory.TOKENS_AND_SESSIONS,
+        OperationCategory.SECRETS_AND_CREDENTIALS,
+        OperationCategory.PASSWORD_MANAGEMENT,
+        OperationCategory.ACCOUNT_RECOVERY,
+        OperationCategory.IDENTITY_PROVIDERS,
+        OperationCategory.ADMINISTRATIVE_FUNCTIONALITY,
+        OperationCategory.DEBUGGING,
+        OperationCategory.INTERNAL_FUNCTIONALITY,
+        OperationCategory.STATE_CHANGING_BUSINESS_OPERATION,
+    }
+)
 _DENIAL = r"\s+(?:(?:are|is)\s+)?(?:not supported|not allowed|disabled|forbidden|rejected)\b"
 _ALIAS_REJECTION = re.compile(
     r"\b(?:aliases|alias multiplicity)" + _DENIAL + r"|\btoo many aliases\b", re.IGNORECASE
@@ -44,6 +59,10 @@ def prepare_probe(
     validate_safe_artifact(schema, base)
     if side_effect_tokens(base.operation_name):
         raise SafeExecutionValidationError("Representative Query fails existing name safety rules.")
+    if base.manual_adjustments or _SENSITIVE_REPETITION.intersection(base.operation.categories):
+        raise SafeExecutionValidationError(
+            "Sensitive, administrative or manually adjusted Queries are ineligible for Query-Shape."
+        )
     document = parse(base.query_text or "")
     if len(document.definitions) != 1:
         raise SafeExecutionValidationError(

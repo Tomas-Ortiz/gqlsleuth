@@ -7,8 +7,8 @@ Queries and review evidence-backed results.
 **SAFE is the default.** ACTIVE capabilities require explicit entry, scoped inputs/selection
 and separate confirmation. Optional local AI explains retained facts; it does not control testing.
 
-This checkout prepares **GQLSleuth 1.1.0 (Beta)**. Version `1.0.0` was published on
-September 29, 2026. [PyPI release history](https://pypi.org/project/gqlsleuth/#history).
+This checkout contains **GQLSleuth 1.1.1 (Beta)**. For published versions, see the
+[PyPI release history](https://pypi.org/project/gqlsleuth/#history).
 
 > Use only against systems you are explicitly authorized to assess. Even read-only requests
 > reach the target application. ACTIVE Mutations may change state; assess their impact before
@@ -69,12 +69,12 @@ Obtain a wheel from a trusted maintainer build or run `uv build` from the source
 Adjust the path to match your wheel's location.
 
 ```bash
-python -m pip install ./dist/gqlsleuth-1.1.0-py3-none-any.whl
+python -m pip install ./dist/gqlsleuth-1.1.1-py3-none-any.whl
 gqlsleuth version
 ```
 
 If PowerShell activation is restricted, invoke the environment's Python/launcher directly,
-for example `.\.venv\Scripts\python.exe -m pip install .\dist\gqlsleuth-1.1.0-py3-none-any.whl`.
+for example `.\.venv\Scripts\python.exe -m pip install .\dist\gqlsleuth-1.1.1-py3-none-any.whl`.
 Do not change system execution policy just for this installation.
 
 Installed users run **`gqlsleuth` directly**. `python -m gqlsleuth` is also supported.
@@ -234,7 +234,7 @@ gqlsleuth scan https://authorized.example/graphql --verbose
 ```
 
 Default output is an assessment-oriented summary. `--verbose` (or `-v`) adds discovery signals,
-review reasons, compact operation inventories and bounded exception/request/response detail.
+review reasons, capability details and bounded exception, request and response detail.
 It changes presentation, not the requests or consent requirements.
 
 ### 3. Generate a report
@@ -305,18 +305,25 @@ INVALID_RESPONSE, NETWORK_FAILURE and unexecuted safety/limit skips. HTTP 200 al
 operation success. GraphQL errors can come from placeholders, business rules or other server
 logic; they are not automatically authentication failures.
 
-Default single-context output caps long lists and states how many items were omitted.
-Use `--verbose` for more analyst detail and JSON for exhaustive retained facts. Named-context output remains a
+Single-context SAFE and ACTIVE scans open with the GraphQL overview and a complete inventory of
+discovered Queries, Mutations and Subscriptions. The inventory orders operations by review
+interest and identifies Mutation eligibility separately. The assessment shows all Findings and a
+bounded shortlist for manual review. Executed Mutations show the observed response body and
+HTTP status. The terminal marks responses that exceed its display limit. Use `--verbose` for
+technical and AI validation detail, and JSON for retained evidence. Named-context scans use the
 pairwise Authorization Differential Review.
 
-The compact Security Validation view always shows Findings and prioritized-review totals;
+The compact Security Assessment view always shows Findings and prioritized-review totals;
 zero-only policy/control/unresolved counts remain available with `--verbose` and in reports.
 Findings precede capability details. Prioritized Review separates the result kind, operation and
 review focus, preserving the existing order and explicit shortlist limits. Zero Findings is not
 security assurance, and review interest is not severity.
+Default Prioritized Review includes HIGH and CRITICAL operations with a specific manual review
+focus. Related structural, input and policy observations share a row where they concern the
+same operation and endpoint.
 
-Operation Review precedes the aggregate Query Execution summary in both normal and verbose
-assessments. For a single endpoint, review sections inherit its identity from the assessment
+Verbose Operation Review precedes the aggregate Query Execution summary. For a single endpoint,
+review sections inherit its identity from the assessment
 header; multiple endpoints retain explicit grouping. Equivalent Object Lookup Review candidates
 share guidance and prerequisites in verbose output and human reports, while each operation keeps
 its argument, return type, interest, follow-up commands and Evidence references. Other structural
@@ -329,21 +336,34 @@ path explanations and progressive-recovery diagnostics belong to verbose/report 
 coverage, failures, operational limitations and redirect-consent warnings remain visible.
 Canonical JSON retains every original counter and technical matching/scoring detail.
 
-Executed Mutations have a compact observed-response preview even without `--verbose`. Small
-previews use the operation name, one status/HTTP/duration line and an observed-response body.
-The existing display policy is unchanged: small
-identifier-only GraphQL results (including null/empty data) can be displayed. Other response
-values, including error messages, are omitted as a whole; the preview shows data presence and
-error counts instead. Previews are capped at 4 KiB, six container levels and 80 visited values;
-oversized/unrenderable bodies are explicitly omitted. This is a conservative display allowlist,
-not general redaction. Even identifiers can be sensitive; canonical JSON remains a potentially
-sensitive artifact containing the exact response. SUCCESS does not establish persisted changes,
-business success or effective authorization. No extra requests are made for previews.
+When Mutation candidates are blocked, the compact Query Execution block includes a
+`BLOCKED_SAFETY` row with a `(Mutation)` qualifier. Attempted Mutations have their own
+execution totals in ACTIVE mode.
+
+Executed Mutations show their selection index, execution status, HTTP status and observed
+response body, including GraphQL error messages. Default output is capped at 4 KiB per body.
+The CLI labels truncated, empty or unrenderable responses and identifies failures that received
+no HTTP response. Verbose output adds duration and a larger body limit. Markdown and HTML
+retain their compact Mutation response policy. Canonical JSON preserves the exact observed bytes.
+Treat terminal captures and report artifacts as sensitive assessment data.
+
+### Inspect retained Query responses
+
+Discovered Operations assigns scan-wide IDs such as `Q1`, `M1` and `S1`. After the execution
+results in an interactive SAFE or ACTIVE scan, select up to five Queries using these IDs or
+unambiguous names, separated by commas. Use IDs for names shared by multiple endpoints.
+Enter skips inspection. ACTIVE Mutation selection accepts both `M1` and the existing numeric `1`.
+The CLI displays up to 4 KiB of the observed body, including GraphQL errors. A skipped or failed
+request displays its recorded reason when there is no HTTP response. Inspection uses the completed
+scan. Non-interactive scans continue directly to the remaining output.
 
 ### Transport failures and process status
 
-Connection failures provide URL/network/proxy/TLS guidance. Malformed or excessively nested
-response JSON and schema parsing failures become controlled results/limitations.
+Scan diagnostics distinguish connection failures, HTTP responses and GraphQL response failures.
+Use `--verbose` for the request method, attempted path, available final URL and redirect count.
+TLS hostname verification can fail before any HTTP response arrives. If a browser behaves
+differently, compare the hostname, certificate trust, session, proxy and redirect settings.
+Malformed or excessively nested response JSON and schema parsing failures appear as limitations.
 
 A **completed scan exits 0 even if all target requests failed or no endpoint was confirmed**.
 Inspect results and limitations rather than treating exit status as availability or vulnerability
@@ -463,8 +483,9 @@ gqlsleuth scan https://authorized.example/graphql --mode active
 ACTIVE explicitly enters active functionality for an authorized target. It first performs the
 ordinary SAFE workflow. **ACTIVE does not mean “run all tests.”**
 
-Generic Mutation, Query-Shape and Query-Depth candidates are previewed in that order during
-ordinary ACTIVE interaction; you explicitly select indices or press Enter for none. Other
+Generic Mutation, Query-Shape and Query-Depth selections appear in that order during ordinary
+ACTIVE interaction. Select indices or press Enter for none. The exact requests and variables for
+selected operations appear before their confirmation prompts. Other
 capabilities require their opt-in flags and exact cases. Each active capability has its **own
 default-NO confirmation**;
 one confirmation never authorizes another capability. Non-interactive stdin executes no active
@@ -476,8 +497,14 @@ behavior, and answering No declines only that capability's batch.
 
 Generic Mutations require successful generation, defensive validation and safety classification,
 explicit selection of at most **five**, then **one final batch confirmation**. Destructive primary
-action tokens remain blocked with no override. Mutation success means execution, not a confirmed
+action tokens and recognized maintenance or bulk operations remain blocked with no override.
+Mutation success means execution, not a confirmed
 vulnerability. Previewed placeholders may need adjustment and are not guaranteed valid target data.
+The generic generator supplies schema-required inputs and omits nullable or defaulted inputs.
+When a resolver reports missing positional arguments, the terminal shows the retained declarations.
+In the reported DVGA example, `login` declares nullable `username: String` and
+`password: String`, while its resolver requires both. The resulting resolver error reveals a
+schema and resolver mismatch. Generic generation follows the schema.
 
 ### Capability index
 
@@ -504,7 +531,8 @@ explicit opt-in/case requirements and **do not prompt**.
 
 ## Optional local AI
 
-Install and run Ollama yourself. Prepare the expected model:
+AI is optional and disabled unless you pass `--ai`. Install and run Ollama with the
+expected model before enabling it.
 
 ```bash
 ollama pull qwen3:8b
@@ -528,154 +556,66 @@ AI itself. It changes only local Ollama read/write/pool waits; the connection ti
 Bounded regeneration can increase total AI-stage time to several request timeouts. Target `--timeout` and
 discovery/introspection/Query/Mutation requests are unaffected. AI timeouts remain non-fatal.
 
-At most **ten local inference attempts** produce **one accepted interpretation** of the completed
+At most **three local inference attempts** produce **one accepted interpretation** of the completed
 single-context scan. Before contacting Ollama, GQLSleuth checks for usable schema summaries,
 analyzed operations or retained security/review facts in the bounded context. Without these,
 AI is `NOT_RUN` because deterministic context is insufficient; this is not a provider failure
 or a security conclusion. Zero Findings alone never suppresses useful interpretation.
-After a hard structural model-output validation failure, a concise correction
-for all distinct safe rejection categories seen so far requests a complete replacement using the
-same bounded context. Repeated categories add no duplicate guidance. Generation stops on the first
-valid interpretation. Connection, timeout, HTTP and missing-model failures are not retried.
-Rejected prose is never replayed, repaired or stored in results.
-Progress shows regeneration attempts; `--verbose` also shows normalized rejection codes.
-If all ten attempts fail, AI remains unavailable while the deterministic assessment completes.
-Reports consume the final result without further inference. This adds no target requests/retries.
+An empty or otherwise unusable reply may trigger another attempt with the same bounded context.
+Generation stops as soon as the assistant returns usable text. Connection, timeout, HTTP and
+missing-model failures end AI interpretation immediately. If structured parsing fails and the
+assistant returned readable text, GQLSleuth labels it **Unstructured AI Response** and displays
+it without retrying. Verbose output includes technical attempt codes. Reports use the accepted
+result without further inference. The completed scan remains available if AI fails.
 The interpretation can discuss retained
 Findings, policy outcomes, controls, unresolved checks, structural candidates and operations.
 Deterministic execution facts remain authoritative. AI adds no target requests, Findings,
 Evidence, scores or consent. Its prose and cross-capability correlations still require review.
 
 Deterministic facts remain application-owned; AI provides bounded, reference-linked interpretation.
-The model covers **every operation actually supplied** (at most 12), with one short interpretation
-and non-destructive manual follow-up each, up to three global review themes, and up to two
-limitations. Context truncation may omit operations; coverage is exact for the supplied subset.
+The model can select a few operations from the supplied context of at most 12. Each selected
+operation has a short interpretation and may include a non-destructive manual follow-up.
+Global themes and limitations are optional. Omission from the interpretation does not change
+deterministic assessment coverage.
 Full schema retrieval and bounded AI input are separate facts: omitted AI operations do not
 make a retrieved schema partial. Security facts preserve opaque endpoint/kind/name scope;
 endpoint-wide facts are not assigned to individual operations.
 Execution totals, priorities and scoped control facts are rendered by the application, not
 regenerated by the model. Canonical JSON uses report schema version 2 and AI contract version 2.
 Summary, global-theme and limitation references use one typed `references` array, limited to
-three supplied operation/security-fact references in total (two or three for global themes).
+three supplied operation or security-fact references in total, when provided.
 Each operation interpretation retains exactly one primary operation reference.
 
 Verbose output and reports include safe usage counters: **prompt tokens**, **completion tokens**,
 the fixed **completion token limit** (2048), **completion tokens remaining**, and normalized
 **provider done reason**. Approximate context headroom uses the configured context limit (8192)
 only when token counts are known; it is separate from output headroom. Missing counts remain
-unknown. Output-limit termination triggers the same bounded regeneration with conciseness
-guidance; the token limit never increases automatically. No prompt, rejected prose or reasoning
-is retained in this metadata. AI prose is best-effort and may be incomplete or inaccurate.
-AI prose carries an advisory notice: compact and unified review output use concise notices;
-the detailed AI section uses the full static notice.
-Narrow prose/execution checks withhold affected fields that contradict supplied facts or assert
-unsupported controls/security conclusions. A static `AI text withheld` notice replaces that field;
-valid sibling fields and exact references remain available. Rejected prose is not retained in
-the shared result, console or JSON/Markdown/HTML reports. Visibly incomplete fields are replaced
-with a distinct incomplete-text notice; complete neighboring fields remain available.
-All concerns retain safe `quality_warnings` without regeneration. These flags are not Findings
-or proof of incorrectness; no flags does not prove
-correctness. SUCCESS means usable structure, references and exact supplied-operation coverage,
-not factual assurance. Hard `validation_failures` remain separate from final-output quality flags.
-Verbose console and human reports explain quality flags in plain language; canonical JSON retains
-the original warning identifiers and order.
-The AI quality summary distinguishes warning categories, withheld text fields, affected operations
-and retained/withheld operation interpretations. Compact console output shows coverage and a single
-category/field summary; verbose output and reports keep the separate follow-up, summary, theme and
-limitation breakdowns. Counts come from structured withholding decisions, not
-rendered text; this presentation-only accounting does not add canonical JSON fields.
-Generation guidance starts with supplied facts and a specific review focus, followed by the
-appropriate untested control or manual check. Operation context distinguishes root lists from
-single objects, includes bounded declared input paths and direct nested list fields, and retains
-the exact operation attribution of review candidates. Omitted structure remains unknown.
-Conditional risks such as "If target authorization is insufficient, deletion could affect an
-unauthorized account" are legitimate hypotheses, not observed weaknesses. Modal wording alone
-does not establish grounding; review the complete claim and its control dependency. A root-list
-recommendation must not be borrowed from a different operation. SUCCESS means no execution error
-was classified, not returned sensitive data, business success or authorization bypass.
-Factual checks apply across summaries, operation analysis, themes, follow-ups and limitations.
-Clear root-return statements are checked against the named root type and list shape; nested
-fields do not change that type. Candidate claims retain their exact operation attribution,
-and truncated input/fact inventories are not proof of absence. Normal Query execution is
-distinct from dedicated depth-control testing: an untested control does not make an executed
-Query unexecuted. Ownership recommendations need relevant inputs or scoped facts; an identifier
-lookup alone does not establish a user-ownership model. Neutral or conditional access-policy
-guidance is appropriate when ownership is unknown.
-Valid sibling fields survive, but a field mixing valid and unsupported
-claims is withheld as a whole rather than rewritten. An accurately scoped supplied Finding may
-still be described. The checks do not prove the truth of arbitrary model prose.
-Narrow grounding flags cover unsupported control-absence claims, contradictory partial-schema
-claims and cross-operation fact references. Untested or unobserved controls are not established
-as absent. Accepted aliases/depth cover the tested quantity only; SUCCESS establishes neither
-business success nor persisted changes. Review questions remain valid without escalating them
-to Findings. The checks are heuristic, not general factual verification or automatic repair.
-Equivalent leading, trailing and comma-delimited conditional hypotheses are supported where the
-supplied structure is relevant. Qualification does not exempt independent factual assertions.
-Generic descriptions such as "string argument" or "list of geographical records" are distinguished
-from explicit schema names; quoted identifiers and root-list shape remain checked. Narrow standalone
-recommendations such as "Ensure authorization is enforced" do not assert existing enforcement;
-independent factual clauses still need support. Ownership-control effectiveness, confirmed IDOR/BOLA
-and sensitive/non-sensitive runtime-content assertions require evidence, not names or review labels.
-Guidance distinguishes authorization/business policy from input validation and SAFE schema-level
-Mutation review from execution. Exactly attributed review candidates take priority over generic
-interest categories: interpretation explains observations and unknowns, follow-up directs authorized
-validation, and limitations describe actual coverage. Zero discovered Mutations differs from
-discovered but unexecuted Mutations. Unsupported unauthorized-access verb forms and runtime
-result-size control-absence claims are withheld. These remain bounded lexical checks, not general
-fact verification or a guarantee of model quality.
-With `--verbose`, **AI Withholding Diagnostics** shows up to 20 recorded field decisions with
-zero-based section/index, supplied references, field name and static rule codes. Any omitted row
-count is explicit. These heuristic categories do not prove a specific model error. No rejected
-prose, prompt or private request material is shown, persisted or added to canonical JSON.
-Developer inspection is documented in the
-[AI architecture](docs/ARCHITECTURE.md#22-optional-ai-assistance); no new CLI flag is required.
-AI coverage uses existing total/included/omitted counters: 12 supplied out of 32 means 20 remain
-outside interpretation. Increasing `--ai-timeout` does not expand context. Partial schema
-inventory without validated analysis remains excluded; unknown schema coverage is not zero.
+unknown. Output-limit termination triggers another attempt only when it leaves no usable
+assistant text. The token limit stays fixed. Telemetry excludes prompts, model reasoning and
+reply text.
 
-The allowlist excludes credentials/tokens, URLs, variables, object IDs, raw responses/errors,
-Evidence, upload material, SDL and WebSocket frames. Target HTTP settings never configure
-Ollama. Input is bounded and may omit facts; no second call fills gaps. Full differential/named-context
-AI, including the special named IDOR route, is unsupported.
+The prompt prioritizes CRITICAL and HIGH review interest and asks for evidence-based analysis
+and specific manual checks. SAFE input includes schema context for discovered Mutations.
+GQLSleuth displays readable advisory text even when it is incomplete, speculative or conflicts
+with the scan.
+`SUCCESS` indicates usable structured output. `UNSTRUCTURED` indicates readable assistant text
+without a usable structured interpretation. Canonical JSON keeps typed references and stores an
+unstructured reply in the optional `ai_interpretation.unstructured_text` field.
 
-An unavailable service, missing model, timeout or invalid output becomes an AI-only status.
-The completed deterministic assessment and requested reports remain available. Default output
-shows concise AI highlights; verbose output and human reports show the complete retained
-interpretation. AI is optional and disabled without `--ai`.
-
-Operation Review joins deterministic reasons and optional AI analysis under individual Query/Mutation
-headings using endpoint, root kind and field identity. Review interest, categories and execution
-status appear once; raw score arithmetic stays in JSON. Clearly labeled AI interpretation and
-manual follow-up remain distinct from deterministic reasons. Without AI, deterministic review
-still works; unavailable AI and withheld fields do not erase it. Unmatched entries stay separate,
-and AI-only entries do not display an internal placeholder for absent deterministic explanation.
-An operation omitted from the AI context still has an explicit coverage notice.
-Structural schema candidates remain in GraphQL Security Review. Normal output shows a bounded
-shortlist, verbose/report detail up to 20 operation blocks, with explicit omitted counts and JSON
-access. Multiple endpoints retain their context; exact references remain
-below the prose and in native expandable HTML details. Summaries
-and cross-operation themes use the same readable prose layout without invented theme titles.
-Human views shorten application-owned notices to `Withheld — unsupported by supplied facts` or
-`Withheld — incomplete model text`; retained model prose and canonical JSON markers are unchanged.
-Default AI output combines model/status, keeps a short advisory notice and shows quality accounting,
-context truncation when applicable, concise highlights and important limitations. It omits zero-only
-withholding breakdowns. Generation metadata follows the complete interpretation in verbose output and
-reports (collapsed in HTML). Safety Notice remains the final human-report section. These layout
+Human views resolve known operation and fact references to readable labels. The default AI summary
+shows the overall interpretation, up to three operation observations and available follow-ups,
+then the model, status and advisory notice. In verbose terminal output, **Operation Review** shows
+deterministic reasons and execution details. **Operation Interpretations** shows all available
+operation-level AI observations and follow-ups under **AI-Assisted Interpretation**. Verbose output
+also includes coverage, references, cross-operation themes and generation metadata. Human reports
+put generation metadata after the interpretation and end with Safety Notice. These layout
 changes preserve JSON schema 2, AI contract 2 and every scan/consent/inference boundary.
-
-The offline withholding investigation retained existing validators: calibrated conditional
-hypotheses and correct schema/execution statements passed, while unsupported control absence,
-contradictions and incomplete text were withheld. Historical withholding counts alone cannot
-identify false positives without original output. Existing content-free field indices and
-`rule_codes` support diagnosis; no rejected prose is retained, repaired or replaced with invented
-analysis. Valid sibling follow-ups and deterministic review remain available.
 
 Developers can check the real local model without scanning a target:
 `uv run python scripts/check_ollama.py`. This optional acceptance script uses a mocked SAFE scan
-and up to ten real local inference attempts, validates the hard structured/reference
-contract including exact per-operation coverage, reports quality flags, attempts, hard rejection codes
-and token usage, and never
-downloads a model. It is not part of normal pytest/CI.
+and up to three real local inference attempts. It checks structured references when available,
+displays the accepted advisory reply and reports attempts, technical failures and token usage.
+It uses a model already installed in Ollama. It is not part of normal pytest/CI.
 
 ### AI performance and virtual machine limitations
 
@@ -743,6 +683,9 @@ and skips unsafe action names. Named-context scans run that workflow independent
 Select up to two individual candidates and confirm the batch. Each reuses one retained attempted
 safe Query, its exact variables and bounds. One request uses exactly three aliases; another
 uses a two-item HTTP batch. No new baseline, retries or threshold search.
+Authentication, credential-handling, administrative and debugging Queries are excluded.
+Among eligible attempts, the selection favors simpler outputs and fewer supplied variables.
+The stage is skipped when no eligible Query is available.
 
 **Meaning:** ACCEPTED/REJECTED/INDETERMINATE describes only that exact shape. Batch acceptance
 does not mean every individual entry succeeded. Neither acceptance nor rejection proves a

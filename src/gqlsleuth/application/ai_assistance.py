@@ -19,7 +19,6 @@ from gqlsleuth.ai.models import (
     AIServiceError,
 )
 from gqlsleuth.ai.prompt import execution_summary
-from gqlsleuth.ai.quality import enforce_interpretation_grounding
 from gqlsleuth.ai.regeneration import corrective_instruction
 from gqlsleuth.ai.usage import summarize_usage
 from gqlsleuth.application.active_execution import ActiveExecutionScanResult
@@ -148,21 +147,18 @@ def interpret_completed_scan(
                 attempts=tuple(attempts),
                 usage=summarize_usage(tuple(attempts), accepted=False),
             )
-        interpretation, quality_warnings, withheld_fields = enforce_interpretation_grounding(
-            interpretation, context
-        )
         attempts.append(AIAttemptUsage(attempt, usage))
         if on_progress:
             on_progress(AIProgress(attempt, "accepted"))
+        unstructured = isinstance(interpretation, str)
         return AIInterpretationResult(
-            AIAnalysisStatus.SUCCESS,
+            AIAnalysisStatus.UNSTRUCTURED if unstructured else AIAnalysisStatus.SUCCESS,
             DEFAULT_AI_MODEL,
             generated_at,
             perf_counter() - started,
             context.metadata,
-            interpretation=interpretation,
-            quality_warnings=quality_warnings,
-            withheld_fields=withheld_fields,
+            interpretation=None if isinstance(interpretation, str) else interpretation,
+            unstructured_text=interpretation if isinstance(interpretation, str) else None,
             attempt_count=attempt,
             validation_failures=tuple(failures),
             references=references,

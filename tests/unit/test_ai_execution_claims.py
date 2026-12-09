@@ -10,9 +10,9 @@ from fixtures.ai_response import reference_items, security_answer_fields, set_op
 from gqlsleuth.ai.context import build_ai_context, serialize_context
 from gqlsleuth.ai.models import AIAnalysisStatus
 from gqlsleuth.ai.prompt import collect_interpretation_quality_warnings, validate_interpretation
-from gqlsleuth.ai.quality import WITHHELD_PROSE
 from gqlsleuth.application.ai_assistance import interpret_completed_scan
 from gqlsleuth.application.safe_execution import execute_generated_queries
+from gqlsleuth.domain.execution import QueryExecutionStatus
 from gqlsleuth.domain.models import ScanMode
 from gqlsleuth.infrastructure.http import HttpClient
 from gqlsleuth.infrastructure.ollama import OllamaClient
@@ -52,11 +52,18 @@ def answer(context):
         ("users", "The operation failed.", False),
         ("me", "`me` returned a GraphQL error.", True),
         ("me", "The query failed with a GraphQL error.", True),
+        ("users", "me and users executed successfully.", False),
+        ("users", "me returned a GraphQL error and users succeeded.", True),
         ("me", "`me` succeeded.", False),
         ("me", "`me` was not executed.", False),
         ("deleteAllPastes", "`deleteAllPastes` was skipped by GQLSleuth.", True),
         ("deleteAllPastes", "GQLSleuth skipped the operation for safety.", True),
         ("deleteAllPastes", "SKIPPED_SAFETY was recorded.", True),
+        (
+            "deleteAllPastes",
+            "The query was skipped for safety. This shows the target has restrictions.",
+            False,
+        ),
         ("deleteAllPastes", "`deleteAllPastes` was blocked by the target.", False),
         ("deleteAllPastes", "`deleteAllPastes` was blocked by the server.", False),
         ("deleteAllPastes", "`deleteAllPastes` failed.", False),
@@ -90,6 +97,40 @@ def test_operation_execution_claims(scan, name, text, valid):
         typed = validate_interpretation(json.dumps(payload), context)
         warnings = collect_interpretation_quality_warnings(typed, context)
         assert "unsupported_execution_claim" in warnings
+
+
+@pytest.mark.parametrize(
+    "text,supported",
+    [
+        ("`login` and `createUser` executed successfully.", False),
+        ("`login` returned a GraphQL error and `createUser` succeeded.", True),
+    ],
+)
+def test_coordinated_mutation_claims_check_both_results(scan, text, supported):
+    context = build_ai_context(scan)
+    statuses = {
+        "login": QueryExecutionStatus.GRAPHQL_ERROR,
+        "createUser": QueryExecutionStatus.SUCCESS,
+    }
+    operations = tuple(
+        operation.model_copy(
+            update={
+                "execution_status": statuses[operation.name],
+                "http_status": 200,
+                "attempted": True,
+            }
+        )
+        if operation.name in statuses
+        else operation
+        for operation in context.operations
+    )
+    context = context.model_copy(update={"operations": operations})
+    create_user = next(operation for operation in operations if operation.name == "createUser")
+    payload = answer(context)
+    set_operations(payload, [{"operation": create_user.operation, "interpretation": text}])
+    typed = validate_interpretation(json.dumps(payload), context)
+    warnings = collect_interpretation_quality_warnings(typed, context)
+    assert ("unsupported_execution_claim" not in warnings) is supported
 
 
 @pytest.mark.parametrize(
@@ -197,9 +238,7 @@ def test_generation_selection_or_preview_is_not_execution(scan, metadata):
     assert "unsupported_execution_claim" in warnings
 
 
-def test_execution_quality_warning_withholds_prose_without_retry_or_target_requests(
-    scan, monkeypatch
-):
+def test_inaccurate_execution_prose_retained_without_retry_or_target_requests(scan, monkeypatch):
     context = build_ai_context(scan)
     before = deepcopy(scan)
     good = answer(context)
@@ -229,13 +268,15 @@ def test_execution_quality_warning_withholds_prose_without_retry_or_target_reque
     )
     assert result.status is AIAnalysisStatus.SUCCESS and result.attempt_count == 1
     assert result.validation_failures == ()
-    assert "unsupported_execution_claim" in result.quality_warnings
+    assert result.quality_warnings == ()
     assert scan == before and scan.evidence == before.evidence
-    assert result.interpretation.summary_interpretation.text == WITHHELD_PROSE
+    assert (
+        result.interpretation.summary_interpretation.text == bad["summary_interpretation"]["text"]
+    )
     assert all(r["messages"][1]["content"] == serialize_context(context) for r in requests)
     assert "QUALITYEXECUTIONCANARY" not in json.dumps(requests)
     for format in ReportFormat:
-        assert "QUALITYEXECUTIONCANARY" not in render_report(
+        assert "QUALITYEXECUTIONCANARY" in render_report(
             build_report(scan, ai_interpretation=result), format
         )
     assert len(requests) == 1

@@ -301,7 +301,7 @@ def test_theme_cannot_invent_shared_inputs_or_extend_to_omitted_operations(
         "Review the supplied structure...",
     ],
 )
-def test_incomplete_model_fields_are_not_rendered_as_complete(calibrated, monkeypatch, fragment):
+def test_incomplete_model_fields_are_rendered_as_advisory(calibrated, monkeypatch, fragment):
     scan, context = calibrated
     before = deepcopy(scan)
     payload = security_answer_fields(context)
@@ -339,15 +339,9 @@ def test_incomplete_model_fields_are_not_rendered_as_complete(calibrated, monkey
     assert result.status is AIAnalysisStatus.SUCCESS
     assert result.attempt_count == len(calls) == 1
     assert calls[0]["messages"][1]["content"] == serialize_context(context)
-    assert result.quality_warnings == ("incomplete_prose",)
-    assert len(result.withheld_fields) == 1
-    assert result.interpretation.operation_interpretations == original.operation_interpretations
-    assert (
-        result.interpretation.review_insights[0].manual_follow_up
-        == original.review_insights[0].manual_follow_up
-    )
-    assert result.interpretation.review_insights[0].interpretation == INCOMPLETE_PROSE
-    assert "1 text field withheld" in " ".join(quality_summary_lines(result))
+    assert result.quality_warnings == () and result.withheld_fields is None
+    assert result.interpretation == original
+    assert not quality_summary_lines(result)
     for width in (45, 120):
         stream = StringIO()
         render_ai(
@@ -355,16 +349,16 @@ def test_incomplete_model_fields_are_not_rendered_as_complete(calibrated, monkey
             result,
             verbose=True,
         )
-        assert fragment not in stream.getvalue()
-        assert "Withheld — incomplete model text" in " ".join(stream.getvalue().split())
+        assert fragment.split()[0] in stream.getvalue()
+        assert "Withheld —" not in stream.getvalue()
+        assert "AI WITHHOLDING DIAGNOSTICS" not in stream.getvalue()
     report = build_report(scan, ai_interpretation=result)
     for format in ReportFormat:
         rendered = render_report(report, format)
-        assert fragment not in html.unescape(rendered)
-        marker = (
-            INCOMPLETE_PROSE if format is ReportFormat.JSON else "Withheld — incomplete model text"
-        )
-        assert marker in html.unescape(rendered).replace("\\.", ".")
+        normalized = html.unescape(rendered).replace("\\.", ".")
+        assert fragment in normalized
+        assert INCOMPLETE_PROSE not in normalized
+        assert "Withheld —" not in rendered
         if format is ReportFormat.JSON:
             canonical = json.loads(rendered)
             assert canonical["report_schema_version"] == 2

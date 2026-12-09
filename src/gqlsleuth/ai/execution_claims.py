@@ -33,6 +33,15 @@ _ASSERTION = re.compile(
     re.IGNORECASE,
 )
 _KIND = re.compile(r"\b(query|queries|mutation|mutations)\b", re.IGNORECASE)
+_LOCAL_SKIP = re.compile(
+    r"\b(?:skipped[_ ]safety|blocked[_ ]safety|skipped\b.{0,40}\bsafety)\b", re.I
+)
+_TARGET_RESTRICTION = re.compile(
+    r"\b(?:target|server|application|api)\b.{0,55}\b"
+    r"(?:restrictions?|prevents?|blocked|blocks?|denied|restricts?)\b",
+    re.I,
+)
+_SKIP_REFERENCE = re.compile(r"^\s*(?:this|that|it|the\s+(?:skip|decision|outcome))\b", re.I)
 _NON_EXECUTION = re.compile(
     r"\b(?:schema|introspection|parsing|retrieval|generation|discovery)\b", re.IGNORECASE
 )
@@ -173,8 +182,11 @@ def _count(context: AIContext, kind: str, state: str) -> int | None:
 def _explicit_operations(clause: str, context: AIContext) -> tuple[AIOperation, ...]:
     kinds = tuple(_KIND.finditer(clause))
     kind = None
-    if kinds:
-        kind = "query" if kinds[-1][0].casefold() in {"query", "queries"} else "mutation"
+    normalized_kinds = {
+        "query" if match[0].casefold() in {"query", "queries"} else "mutation" for match in kinds
+    }
+    if len(normalized_kinds) == 1:
+        kind = next(iter(normalized_kinds))
     return tuple(
         operation
         for operation in context.operations
@@ -194,12 +206,45 @@ def validate_execution_claims(interpretation: AIInterpretation, context: AIConte
     to another named operation or to aggregate claims. No rejected text is retained.
     """
     by_ref = {o.operation: o for o in context.operations}
+    names = "|".join(
+        re.escape(name)
+        for name in sorted(
+            {
+                name
+                for operation in context.operations
+                for name in (operation.operation, operation.name)
+            },
+            key=lambda name: (-len(name), name),
+        )
+    )
+    joined_subjects = (
+        re.compile(
+            rf"(?<![\w/])((?:{names})[\"'\x60]?)"
+            rf"(?:\s*,\s*|\s+and\s+)(?=(?:query\s+|mutation\s+)?[\"'\x60]?(?:{names})(?![\w/]))"
+        )
+        if names
+        else None
+    )
     for text, refs in _entries(interpretation, context):
         scope: tuple[AIOperation, ...] = tuple(by_ref[ref] for ref in refs)
         kind: str | None = None
+        prior_skip = False
+        if joined_subjects:
+            text = joined_subjects.sub(r"\1 & ", text)
         # Carry scope across a short entry, allowing coordinated counts and "It ...".
         # Negation does not carry across conjunctions or sentences.
         for clause in re.split(r"[.!?;:,\n]|\b(?:but|however|yet|and)\b", text):
+            if not clause.strip():
+                continue
+            local_skip = bool(_LOCAL_SKIP.search(clause))
+            target_restriction = _TARGET_RESTRICTION.search(clause)
+            if (
+                target_restriction
+                and (local_skip or (prior_skip and _SKIP_REFERENCE.match(clause)))
+                and not _NON_ASSERTION.search(clause[: target_restriction.start()])
+            ):
+                raise AIValidationError("facts", "unsupported_execution_claim")
+            prior_skip = local_skip
             assertions = tuple(_ASSERTION.finditer(clause))
             if not assertions:
                 explicit = _explicit_operations(clause, context)
@@ -210,9 +255,10 @@ def validate_execution_claims(interpretation: AIInterpretation, context: AIConte
             kinds = tuple(_KIND.finditer(clause))
             # Exact entry references disambiguate duplicate names across endpoints/roots.
             if explicit and refs and not kinds:
-                scoped = tuple(o for o in explicit if o.operation in refs)
-                if scoped:
-                    explicit = scoped
+                scoped_names = {o.name for o in explicit if o.operation in refs}
+                explicit = tuple(
+                    o for o in explicit if o.name not in scoped_names or o.operation in refs
+                )
             if explicit:
                 scope, kind = explicit, None
             elif kinds and (
@@ -261,7 +307,11 @@ def validate_execution_claims(interpretation: AIInterpretation, context: AIConte
                     lower,
                 ):
                     continue
-                if state == "blocked" and re.search(r"\b(?:gqlsleuth|scanner|safety)\b", lower):
+                if (
+                    state == "blocked"
+                    and re.search(r"\b(?:gqlsleuth|scanner|safety)\b", lower)
+                    and not re.search(r"\b(?:target|server|application|api)\b", lower)
+                ):
                     state = "safety"
                 if state == "skipped" and "safety" in lower:
                     state = "safety"

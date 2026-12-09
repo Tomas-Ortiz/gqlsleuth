@@ -207,7 +207,7 @@ def test_compact_and_verbose_leave_results_requests_and_all_report_formats_ident
     assert "Why:" not in compact.stdout
     assert "query {" not in compact.stdout
     assert "Prioritized review items" in compact.stdout
-    assert "Use --verbose for technical details" in compact.stdout
+    assert "DISCOVERED OPERATIONS" in compact.stdout
     assert "Deterministic review:" in verbose.stdout and "GENERATED QUERIES" in verbose.stdout
     assert "canonical JSON report" in verbose.stdout
     assert "Safe Query execution skipped this query as a precaution" in verbose.stdout

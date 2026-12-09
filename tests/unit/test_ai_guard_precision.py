@@ -2,7 +2,6 @@
 
 import json
 from copy import deepcopy
-from dataclasses import asdict, replace
 
 import httpx
 import pytest
@@ -11,7 +10,7 @@ from fixtures.ai_response import reference_items, security_answer_fields
 from gqlsleuth.ai import quality
 from gqlsleuth.ai.context import build_ai_context, serialize_context
 from gqlsleuth.ai.models import AIAnalysisStatus
-from gqlsleuth.ai.prompt import QUALITY_WARNING_ORDER, validate_interpretation
+from gqlsleuth.ai.prompt import validate_interpretation
 from gqlsleuth.ai.quality import WITHHELD_PROSE, enforce_interpretation_grounding
 from gqlsleuth.ai.sections import quality_summary_lines
 from gqlsleuth.application.ai_assistance import interpret_completed_scan
@@ -313,7 +312,7 @@ def test_declared_return_type_must_match_referenced_operation(phase_ten_scan):
     assert len(decisions) == 1
 
 
-def test_diagnostics_use_one_pass_and_remain_internal(prepared, monkeypatch):
+def test_production_path_never_runs_legacy_grounding(prepared, monkeypatch):
     scan, context = prepared
     before = deepcopy(scan)
     payload = payload_for(
@@ -350,27 +349,13 @@ def test_diagnostics_use_one_pass_and_remain_internal(prepared, monkeypatch):
     )
     assert result.status is AIAnalysisStatus.SUCCESS
     assert result.attempt_count == len(requests) == 1
-    assert len(calls) == 1 + 2 * len(context.operations)
+    assert calls == []
     assert requests[0]["messages"][1]["content"] == serialize_context(context)
     assert scan == before and scan.evidence == before.evidence
-    assert len(result.withheld_fields) == 1
-    decision = result.withheld_fields[0]
-    assert decision.rule_codes == tuple(
-        code
-        for code in QUALITY_WARNING_ORDER
-        if code in {"unsupported_control_claim", "unsupported_execution_claim"}
-    )
-    assert set(asdict(decision)) == {"section", "index", "field", "rule_codes"}
-    assert decision == replace(decision, rule_codes=())
-    assert len(set((decision, replace(decision, rule_codes=())))) == 1
-    assert result.interpretation.operation_interpretations[decision.index].operation.endswith(
-        "/createUser"
-    )
-    assert quality_summary_lines(result)
+    assert result.withheld_fields is None and not quality_summary_lines(result)
+    assert not result.quality_warnings
     report = build_report(scan, ai_interpretation=result)
     for format in ReportFormat:
         rendered = render_report(report, format)
         assert "rule_codes" not in rendered and "withheld_fields" not in rendered
-        assert (
-            payload["operation_interpretations"][decision.index]["interpretation"] not in rendered
-        )
+        assert "has no authorization controls" in rendered

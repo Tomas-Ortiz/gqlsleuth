@@ -14,7 +14,6 @@ from gqlsleuth.ai.models import (
     MAX_AI_OPERATIONS,
     MAX_CONTEXT_BYTES,
     AIAnalysisStatus,
-    AIServiceError,
     AIValidationError,
 )
 from gqlsleuth.ai.prompt import build_response_schema, execution_summary, validate_interpretation
@@ -62,22 +61,53 @@ def test_generation_schema_uses_exact_supplied_refs_and_does_not_mutate_context(
     assert build_response_schema(context) == schema
 
 
-def test_empty_reference_sets_produce_empty_sections_without_invented_refs(completed):
-    context = build_ai_context(completed).model_copy(
-        update={"operations": (), "security_facts": ()}
+@pytest.mark.parametrize("has_operations", [False, True])
+@pytest.mark.parametrize("has_facts", [False, True])
+def test_generation_schema_only_offers_available_reference_kinds(
+    phase_ten_scan, has_operations, has_facts
+):
+    scan, _ = phase_ten_scan("type Query { items: [Item] } type Item { id: ID }")
+    populated = build_ai_context(scan)
+    assert populated.operations and populated.security_facts
+    context = populated.model_copy(
+        update={
+            "operations": populated.operations if has_operations else (),
+            "security_facts": populated.security_facts if has_facts else (),
+        }
     )
     schema = build_response_schema(context)
-    for section in (
-        "operation_interpretations",
-        "review_insights",
-    ):
-        assert schema["properties"][section]["maxItems"] == 0
-    for name in ("AISummaryInterpretation", "AIInterpretiveLimitation"):
-        assert schema["$defs"][name]["properties"]["references"]["maxItems"] == 0
-    # Building an empty schema must not modify the next populated request.
-    assert build_response_schema(build_ai_context(completed))["properties"][
-        "operation_interpretations"
-    ]["maxItems"] == len(build_ai_context(completed).operations)
+    definitions = schema["$defs"]
+    serialized = json.dumps(schema)
+    assert '"enum": []' not in serialized
+    expected_refs = {
+        "AIOperationReference": [o.operation for o in context.operations],
+        "AISecurityFactReference": [f.security_fact_ref for f in context.security_facts],
+    }
+    available = []
+    for name, refs in expected_refs.items():
+        if refs:
+            assert definitions[name]["properties"]["ref"]["enum"] == refs
+            available.append({"$ref": f"#/$defs/{name}"})
+        else:
+            assert name not in serialized
+    for name in ("AISummaryInterpretation", "AIReviewInsight", "AIInterpretiveLimitation"):
+        references = definitions[name]["properties"]["references"]
+        assert references["uniqueItems"] is True
+        if not available:
+            assert references["maxItems"] == 0 and "items" not in references
+        elif len(available) == 1:
+            assert references["items"] == available[0] and references["maxItems"] == 3
+        else:
+            assert references["items"]["oneOf"] == available and references["maxItems"] == 3
+    entries = schema["properties"]["operation_interpretations"]
+    assert entries["maxItems"] == len(context.operations)
+    if not has_operations:
+        assert "items" not in entries and "AIOperationInterpretation" not in serialized
+    if len(context.operations) + len(context.security_facts) < 2:
+        assert schema["properties"]["review_insights"]["maxItems"] == 0
+    assert build_response_schema(populated)["properties"]["operation_interpretations"][
+        "maxItems"
+    ] == len(populated.operations)
 
 
 @pytest.mark.parametrize(
@@ -87,7 +117,6 @@ def test_empty_reference_sets_produce_empty_sections_without_invented_refs(compl
         ("schema", "schema", "invalid_schema"),
         ("bare_name", "reference", "unknown_operation_reference"),
         ("unknown_fact", "reference", "invalid_security_references"),
-        ("summary", "reference", "incomplete_operation_interpretation_set"),
     ],
 )
 def test_validation_diagnostics_are_safe_and_never_retry(completed, change, stage, code):
@@ -102,8 +131,6 @@ def test_validation_diagnostics_are_safe_and_never_retry(completed, change, stag
         payload["summary_interpretation"]["references"] = reference_items(
             security_facts=["SF99999"]
         )
-    elif change == "summary":
-        payload["operation_interpretations"].pop()
     content = "{PRIVATE_CANARY" if change == "malformed" else json.dumps(payload)
     with pytest.raises(AIValidationError) as caught:
         validate_interpretation(content, context)
@@ -116,12 +143,8 @@ def test_validation_diagnostics_are_safe_and_never_retry(completed, change, stag
         return httpx.Response(200, json=envelope(content))
 
     client = OllamaClient(transport=httpx.MockTransport(handler))
-    with pytest.raises(AIServiceError) as service_error:
-        client.interpret(context)
-    assert service_error.value.code == code
-    assert service_error.value.__cause__.stage == stage
+    assert client.interpret(context) == content
     assert len(calls) == 1
-    assert "CANARY" not in str(service_error.value)
 
 
 @pytest.mark.parametrize("thinking", [None, "", "<think>PRIVATE_REASONING_CANARY</think>"])
@@ -221,18 +244,41 @@ def test_context_is_prioritized_and_bounded_by_count_and_bytes(phase_ten_scan):
     assert len(serialize_context(large).encode("utf-8")) <= MAX_CONTEXT_BYTES
 
 
-def test_empty_context_still_accepts_valid_structured_interpretation(phase_ten_scan):
+@pytest.mark.parametrize("schema_only", [False, True])
+def test_zero_fact_context_can_return_advisory_prose(phase_ten_scan, schema_only):
     safe, _ = phase_ten_scan("type Query { health: String }")
-    analysis = safe.query_generation.operation_analysis
-    safe = replace(
-        safe,
-        query_generation=replace(
-            safe.query_generation, operation_analysis=replace(analysis, endpoints=())
-        ),
-    )
+    if schema_only:
+        analysis = safe.query_generation.operation_analysis
+        safe = replace(
+            safe,
+            query_generation=replace(
+                safe.query_generation, operation_analysis=replace(analysis, endpoints=())
+            ),
+        )
     context = build_ai_context(safe)
-    assert context.operations == ()
-    assert validate_interpretation(json.dumps(answer(context)), context)
+    assert context.schemas and context.security_facts == ()
+    assert bool(context.operations) is not schema_only
+    payload = answer(context)
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        schema = json.loads(request.content)["format"]
+        if '"enum": []' in json.dumps(schema):
+            return httpx.Response(400, json={"error": "enum must be a non-empty array"})
+        return httpx.Response(200, json=envelope(json.dumps(payload)))
+
+    client = OllamaClient(transport=httpx.MockTransport(respond))
+    result = interpret_completed_scan(safe, client=client)
+    assert result.status is AIAnalysisStatus.SUCCESS and result.attempt_count == len(calls) == 1
+    assert (
+        result.interpretation.summary_interpretation.text
+        == payload["summary_interpretation"]["text"]
+    )
+    assert not result.references.security_facts
+    payload["summary_interpretation"]["references"] = reference_items(security_facts=["SF999"])
+    with pytest.raises(AIValidationError, match="invalid_security_references"):
+        validate_interpretation(json.dumps(payload), context)
 
 
 def test_same_named_query_and_mutation_keep_independent_states(phase_ten_scan):
@@ -354,8 +400,8 @@ def test_canaries_are_excluded_from_exact_ollama_request_by_construction(complet
             "limitations",
         }
         prompt = payload["messages"][0]["content"]
-        assert "Analyze EVERY supplied operation exactly once" in prompt
-        assert "one specific non-destructive manual follow-up" in prompt
+        assert "Choose up to three supplied operations" in prompt
+        assert "specific non-destructive manual" in prompt
         assert "Review interest is" in prompt and "not severity" in prompt
         assert "review_focus" not in prompt
         assert "operation_explanations" not in prompt
@@ -383,7 +429,7 @@ def test_canaries_are_excluded_from_exact_ollama_request_by_construction(complet
         "limitations",
     ],
 )
-def test_unknown_operation_references_reject_the_whole_response(completed, section):
+def test_unknown_operation_references_use_unstructured_fallback(completed, section):
     context = build_ai_context(completed)
     payload = answer(context)
     invented = "endpoint_1/mutation/totallyInventedAdminBackdoor"
@@ -401,9 +447,10 @@ def test_unknown_operation_references_reject_the_whole_response(completed, secti
         )
     )
     result = interpret_completed_scan(completed, client=client)
-    assert result.status is AIAnalysisStatus.INVALID_RESPONSE
+    assert result.status is AIAnalysisStatus.UNSTRUCTURED
     assert result.interpretation is None
-    assert invented not in result.error_message
+    assert result.attempt_count == 1
+    assert invented in result.unstructured_text
 
 
 @pytest.mark.parametrize(
@@ -414,7 +461,13 @@ def test_malformed_model_responses_are_controlled(completed, invalid):
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=envelope(invalid)))
     )
     result = interpret_completed_scan(completed, client=client)
-    assert result.status is AIAnalysisStatus.INVALID_RESPONSE
+    if invalid in {"{}", "[]", "null"}:
+        assert result.status is AIAnalysisStatus.INVALID_RESPONSE
+        assert result.unstructured_text is None
+    else:
+        assert result.status is AIAnalysisStatus.UNSTRUCTURED
+        assert result.unstructured_text == invalid.split("</think>")[-1]
+        assert result.attempt_count == 1
     assert result.interpretation is None
 
 
@@ -437,9 +490,8 @@ def test_output_structure_is_strict_and_bounded(completed, change):
 @pytest.mark.parametrize(
     "change",
     [
-        "missing",
         "review_focus",
-        "operation_interpretations",
+        "wrong_operation_interpretations_type",
         "manual_review_suggestions",
         "long_text",
         "too_many",
@@ -448,8 +500,8 @@ def test_output_structure_is_strict_and_bounded(completed, change):
 def test_operation_interpretations_replaces_obsolete_fields_and_retains_bounds(completed, change):
     context = build_ai_context(completed)
     payload = answer(context)
-    if change == "missing":
-        del payload["operation_interpretations"]
+    if change == "wrong_operation_interpretations_type":
+        payload["operation_interpretations"] = {}
     elif change == "long_text":
         payload["operation_interpretations"][0]["interpretation"] = "x" * 601
     elif change == "too_many":
@@ -477,7 +529,6 @@ def test_operation_interpretations_replaces_obsolete_fields_and_retains_bounds(c
         ("oversized", AIAnalysisStatus.INVALID_RESPONSE, "invalid_response"),
         ("nested_envelope", AIAnalysisStatus.INVALID_RESPONSE, "invalid_response"),
         ("nested_valid_envelope", AIAnalysisStatus.INVALID_RESPONSE, "invalid_response"),
-        ("nested_content", AIAnalysisStatus.INVALID_RESPONSE, "invalid_json"),
         ("nested_404", AIAnalysisStatus.HTTP_ERROR, "http_error"),
     ],
 )
@@ -517,8 +568,6 @@ def test_adapter_failures_are_nonfatal_with_content_only_regeneration(
                 return httpx.Response(
                     200, text=valid[:-1] + ', "extra":' + "[" * 129 + "0" + "]" * 129 + "}"
                 )
-            if failure == "nested_content":
-                return httpx.Response(200, json=envelope(nested))
             return httpx.Response(404 if failure == "nested_404" else 200, text=nested)
         return httpx.Response(200, json={"done": False, "error": "SECRET error dump"})
 
@@ -541,11 +590,11 @@ def test_adapter_failures_are_nonfatal_with_content_only_regeneration(
     }
     content_failure = expected is AIAnalysisStatus.INVALID_RESPONSE
     assert result.error_message == (
-        "AI assistance could not produce a valid interpretation after 10 attempts."
+        "AI assistance could not produce a valid interpretation after 3 attempts."
         if content_failure
         else messages[code]
     )
-    assert len(calls) == (10 if content_failure else 1)
+    assert len(calls) == (3 if content_failure else 1)
     assert result.interpretation is None
     assert "SECRET" not in str(result)
     assert completed == before
@@ -706,12 +755,10 @@ def test_execution_summary_separates_attempts_success_errors_and_skips(mixed_que
         "Query requests: 9 attempted; 9 SUCCESS.",
     ],
 )
-def test_false_execution_summary_is_rejected_after_bounded_regeneration(
-    mixed_query_outcomes, claim
-):
+def test_inaccurate_execution_summary_is_advisory_without_regeneration(mixed_query_outcomes, claim):
     context = build_ai_context(mixed_query_outcomes)
     payload = answer(context)
-    payload["scan_summary"] = {"text": claim, "operations": []}
+    payload["summary_interpretation"]["text"] = claim
     calls = []
 
     def handler(request):
@@ -721,9 +768,9 @@ def test_false_execution_summary_is_rejected_after_bounded_regeneration(
     result = interpret_completed_scan(
         mixed_query_outcomes, client=OllamaClient(transport=httpx.MockTransport(handler))
     )
-    assert result.status is AIAnalysisStatus.INVALID_RESPONSE
-    assert result.interpretation is None
-    assert len(calls) == 10
+    assert result.status is AIAnalysisStatus.SUCCESS
+    assert result.interpretation.summary_interpretation.text == claim
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize(

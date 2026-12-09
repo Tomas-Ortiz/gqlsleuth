@@ -146,7 +146,7 @@ def test_cli_preview_confirmation_reports_and_disabled_invariance(
     assert controlled[: len(original)] == original
     assert len(controlled) == len(original) + count
     assert len(confirmations) == int(interactive)
-    assert "ACTIVE MUTATION CANDIDATES" in result.output
+    assert "DISCOVERED OPERATIONS" in result.output
     for text in (
         "MUTATION AUTHORIZATION VALIDATION",
         "Target identifier",

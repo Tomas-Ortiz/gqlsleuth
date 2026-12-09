@@ -11,7 +11,12 @@ from rich.console import Console
 from fixtures.ai_response import reference_items, security_answer_fields
 from fixtures.whole_scan_ai import SDL, SECRET, assemble
 from gqlsleuth.ai.context import build_ai_context, serialize_context
-from gqlsleuth.ai.models import AIAnalysisStatus, AIInterpretation, AIInterpretationResult
+from gqlsleuth.ai.models import (
+    AIAnalysisStatus,
+    AIInterpretation,
+    AIInterpretationResult,
+    AIReferenceProjection,
+)
 from gqlsleuth.ai.prompt import build_system_prompt
 from gqlsleuth.domain.authorization_policy import PolicyStatus
 from gqlsleuth.domain.models import ConfidenceLevel, ScanMode, Target
@@ -19,7 +24,11 @@ from gqlsleuth.domain.subscriptions import SubscriptionOutcome
 from gqlsleuth.infrastructure.http import HttpClient
 from gqlsleuth.infrastructure.ollama import OllamaClient
 from gqlsleuth.infrastructure.websocket import WebSocketClient
-from gqlsleuth.presentation.assessment import CAPABILITY_ORDER, build_assessment
+from gqlsleuth.presentation.assessment import (
+    CAPABILITY_ORDER,
+    build_assessment,
+    compact_manual_review,
+)
 from gqlsleuth.presentation.completed import render_completed_assessment
 from gqlsleuth.presentation.console import CONSOLE_THEME, render_ai
 from gqlsleuth.presentation.multiplicity import render_multiplicity
@@ -246,8 +255,31 @@ def test_compact_target_and_discovered_endpoints(
         ),
     )
     monkeypatch.setattr(completed, "build_report", lambda *args, **kwargs: report)
+    schema_scan = safe.query_generation.operation_analysis.schema_scan
+    introspection = schema_scan.introspection
+    detection = introspection.detection
+    detection = replace(
+        detection,
+        discovery=replace(detection.discovery, target=report.target),
+        detections=tuple(
+            replace(
+                detection.detections[0], candidate_url=entry.endpoint, confidence=entry.confidence
+            )
+            for entry in report.endpoints
+        ),
+    )
+    schema_scan = replace(schema_scan, introspection=replace(introspection, detection=detection))
+    safe = replace(
+        safe,
+        query_generation=replace(
+            safe.query_generation,
+            operation_analysis=replace(
+                safe.query_generation.operation_analysis, schema_scan=schema_scan
+            ),
+        ),
+    )
     text = capture(safe, width=width)
-    header = text.split("GraphQL Overview", 1)[0]
+    header = text.split("GRAPHQL OVERVIEW", 1)[0]
     # Rich may fold long URLs on narrow terminals, but must preserve every character.
     compact_header = "".join(header.split())
     assert "Target:" + target in compact_header
@@ -258,7 +290,9 @@ def test_compact_target_and_discovered_endpoints(
     assert "possible" not in header and "not_detected" not in header
     if endpoint_count == 2:
         assert compact_header.index(urls[0]) < compact_header.index(urls[1])
-    assert f"{endpoint_count} confirmed / probable" in " ".join(text.split())
+    assert ("No confirmed or probable GraphQL endpoints." in " ".join(text.split())) is (
+        endpoint_count == 0
+    )
     assert max(map(len, text.splitlines())) <= width
 
 
@@ -280,12 +314,12 @@ def test_rendering_is_local_and_preserves_result_json_and_ai(whole, monkeypatch,
     monkeypatch.setattr(WebSocketClient, "__enter__", forbidden)
     text = capture(whole, width=width, verbose=verbose)
     assert max(map(len, text.splitlines())) <= width
-    assert "GQLSLEUTH ASSESSMENT" in text and "SECURITY VALIDATION" in text
+    assert "GRAPHQL OVERVIEW" in text and "SECURITY ASSESSMENT" in text
     assert SECRET not in text
     if not verbose:
         assert "Variables:" not in text and "\nRESPONSE\n" not in text
         assert "Evidence Summary" not in text
-        assert "Use --verbose" in text
+        assert "CAPABILITY RESULTS" not in text
     else:
         for title in ("Discovery & Schema", "Operations & Execution", "Specialized Surfaces"):
             assert title.upper() in text
@@ -303,7 +337,7 @@ def test_caps_report_exact_omissions_and_verbose_is_bounded(whole):
         whole, authentication_token_security=replace(auth, findings=auth.findings * 12)
     )
     compact = capture(expanded)
-    assert "Showing 10 of 17 findings" in compact
+    assert "of 17 findings" not in compact
     assert "Showing 10 of 17 findings" not in capture(expanded, verbose=True)
     review = expanded.safe_execution.query_generation.security_review
     generation = replace(
@@ -317,8 +351,15 @@ def test_caps_report_exact_omissions_and_verbose_is_bounded(whole):
             safe_execution=replace(expanded.safe_execution, query_generation=generation),
         ),
     )
-    view = build_assessment(build_report(expanded))
-    assert f"Showing 8 of {len(view.manual_review)} prioritized review items" in capture(expanded)
+    report = build_report(expanded)
+    view = build_assessment(report)
+    distinct = compact_manual_review(report, view.manual_review)
+    assert len(distinct) < len(view.manual_review)
+    compact = capture(expanded)
+    if len(distinct) > 8:
+        assert f"Showing 8 of {len(distinct)} prioritized review items" in compact
+    else:
+        assert "prioritized review items" not in compact
 
 
 @pytest.mark.parametrize("format", [ReportFormat.MARKDOWN, ReportFormat.HTML])
@@ -344,6 +385,50 @@ def test_human_hierarchy_retains_every_technical_section_and_safety_last(whole, 
         assert "<script" not in output
 
 
+def test_ai_compact_uses_single_operation_insight_in_partial_result(whole):
+    context = build_ai_context(whole)
+    fields = security_answer_fields(context)
+    operation = context.operations[0]
+    raw_summary = f"The {operation.name} ({operation.operation}) deserves a scoped manual review."
+    fields["summary_interpretation"]["text"] = raw_summary
+    fields["operation_interpretations"] = []
+    fields["review_insights"] = [
+        {
+            "references": reference_items(
+                [operation.operation], [context.security_facts[0].security_fact_ref]
+            ),
+            "interpretation": "Review this operation against its intended access policy.",
+            "manual_follow_up": "Verify the intended policy.",
+        },
+        {
+            "references": reference_items([item.operation for item in context.operations[1:3]]),
+            "interpretation": "This cross-operation theme belongs in verbose output.",
+            "manual_follow_up": "Compare the intended scopes.",
+        },
+    ]
+    result = AIInterpretationResult(
+        AIAnalysisStatus.SUCCESS,
+        "qwen3:8b",
+        STAMP,
+        1.0,
+        context.metadata,
+        AIInterpretation.model_validate(fields),
+        references=AIReferenceProjection(operations=context.operations),
+    )
+    stream = StringIO()
+    render_ai(Console(file=stream, width=120, theme=CONSOLE_THEME), result)
+    output = stream.getvalue()
+    assert f"{operation.kind.value.title()}: {operation.name}" in output
+    assert "Review this operation against its intended access policy." in output
+    assert "Verify the intended policy." in output
+    assert operation.operation not in output and "References:" not in output
+    assert f"The {operation.name} deserves a scoped manual review." in output
+    assert "This cross-operation theme belongs in verbose output." not in output
+    assert operation.operation in render_report(
+        build_report(whole, ai_interpretation=result), ReportFormat.JSON
+    )
+
+
 def test_ai_compact_caps_insights_and_verbose_retains_complete_answer(whole):
     context = build_ai_context(whole)
     fields = security_answer_fields(context)
@@ -362,9 +447,14 @@ def test_ai_compact_caps_insights_and_verbose_retains_complete_answer(whole):
     output = StringIO()
     render_ai(Console(file=output, width=120, theme=CONSOLE_THEME), result)
     text = output.getvalue()
-    assert "INTERPRETIVE SUMMARY" in text and "AI-generated interpretation" in text
+    assert "AI-ASSISTED SUMMARY" in text and "Advisory AI interpretation" in text
+    summary = fields["summary_interpretation"]["text"]
+    assert text.index(summary) < text.index("Review the apparent role")
+    assert text.index("Review the apparent role") < text.index("Model: qwen3:8b")
+    assert text.count("Advisory AI interpretation") == 1
+    assert text.count("Review the apparent role") == 1
     assert "EXECUTION SUMMARY" not in text and "SECURITY FACT REVIEWS" not in text
-    assert f"{len(context.operations)} additional AI entries" in text
+    assert "References:" not in text and "CROSS-OPERATION REVIEW THEMES" not in text
     output = StringIO()
     render_ai(Console(file=output, width=120, theme=CONSOLE_THEME), result, verbose=True)
     assert "EXECUTION SUMMARY (VALIDATED FACTS)" in output.getvalue()

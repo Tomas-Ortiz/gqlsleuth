@@ -51,6 +51,9 @@ def response(context, text, name="updateUser"):
         "The operation is missing authorization controls.",
         "The operation is missing input validation.",
         "The operation has no authorization controls.",
+        "The assessment reveals that the application has limited security controls, "
+        "with no active authorization policies or sensitive input validation.",
+        "The application has no active authorization policies.",
         "The mutation has no input validation controls.",
         "The mutation does not have authorization controls.",
         "The mutation does not enforce authorization.",
@@ -83,6 +86,7 @@ def test_unexecuted_review_operation_does_not_establish_control_absence(context,
         "authorization controls are present.",
         "Based on the provided facts, manual review is required.",
         "The provider supplies input validation information for manual review.",
+        "Review whether the application has limited security controls.",
     ],
 )
 def test_evidence_limitations_and_manual_uncertainty_are_not_absence(context, text):

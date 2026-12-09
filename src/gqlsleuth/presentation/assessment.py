@@ -1,10 +1,10 @@
 """Pure assessment projection of retained report facts, never a security evaluator."""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
-from gqlsleuth.domain.analysis import InterestPriority
+from gqlsleuth.domain.analysis import PRIORITY_RANK, InterestPriority, OperationCategory
 from gqlsleuth.domain.models import ConfidenceLevel
 from gqlsleuth.presentation.capabilities import capability_wording
 from gqlsleuth.presentation.limitations import null_data_limitations, summarize_issues
@@ -16,6 +16,7 @@ DEFAULT_MAX_FINDINGS = 10
 DEFAULT_MAX_MANUAL_REVIEW_ITEMS = 8
 DEFAULT_MAX_LIMITATIONS = 5
 DEFAULT_MAX_AI_INSIGHTS = 3
+CAPABILITY_SCOPE_NOTICE = "Capability scope/coverage limitations are retained in technical details."
 
 PRIORITIZED_REVIEW_TITLE = "Prioritized Review"
 PRIORITIZED_REVIEW_NOTICE = (
@@ -100,6 +101,73 @@ class AssessmentPresentationSummary:
             else "No deterministic Findings were produced by the executed checks; "
             "this does not establish target security."
         )
+
+
+def compact_manual_review(
+    report: ReportContext, items: tuple[AssessmentItem, ...]
+) -> tuple[AssessmentItem, ...]:
+    """Add category-based focus and group overlapping observations by operation and endpoint."""
+    high_interest = {
+        (op.endpoint, f"{op.kind.value} {op.name}"): op
+        for op in report.review_candidates
+        if op.priority in {InterestPriority.CRITICAL_INTEREST, InterestPriority.HIGH_INTEREST}
+    }
+    grouped: dict[tuple[str, str], list[AssessmentItem]] = {}
+    for item in items:
+        if item.capability != "Operations":
+            grouped.setdefault((item.endpoint, item.operation), []).append(item)
+    for key, operation in high_interest.items():
+        focus = _operation_review_focus(operation.categories)
+        grouped.setdefault(key, []).append(
+            AssessmentItem("Operations", key[1], "REVIEW", focus, key[0])
+        )
+
+    def order(key: tuple[str, str]) -> tuple[int, int, int]:
+        operation = high_interest.get(key)
+        state = grouped[key][0].state
+        return (
+            int(state not in {"VIOLATION", "UNRESOLVED"}),
+            PRIORITY_RANK[operation.priority] if operation else len(PRIORITY_RANK),
+            -operation.interest_score if operation else 0,
+        )
+
+    rows = []
+    for key in sorted(grouped, key=order):
+        first, *others = grouped[key]
+        labels = dict.fromkeys(
+            (
+                first.label,
+                *(
+                    f"{item.capability} — {item.label}"
+                    if item.state in {"VIOLATION", "UNRESOLVED"}
+                    and item.capability != first.capability
+                    else item.label
+                    for item in others
+                ),
+            )
+        )
+        rows.append(replace(first, label=" · ".join(labels)))
+    return tuple(rows)
+
+
+def _operation_review_focus(categories: tuple[OperationCategory, ...]) -> str:
+    subject = set(categories)
+    if subject & {OperationCategory.AUTHENTICATION, OperationCategory.TOKENS_AND_SESSIONS}:
+        return "Review authentication and session controls"
+    if OperationCategory.DEBUGGING in subject:
+        return "Review access to diagnostic operations"
+    if OperationCategory.USER_MANAGEMENT in subject:
+        return "Review account-management authorization and input handling"
+    if OperationCategory.ADMINISTRATIVE_FUNCTIONALITY in subject:
+        return "Review administrative access and privilege boundaries"
+    if OperationCategory.AUTHORIZATION in subject:
+        return "Review authorization and permitted access"
+    topics = ", ".join(category_label(category.value).lower() for category in categories[:2])
+    return (
+        f"Review access and input handling for {topics}"
+        if topics
+        else "Review intended access and input handling"
+    )
 
 
 def schema_count_label(report: ReportContext, count: int) -> str:
@@ -265,9 +333,7 @@ def build_assessment(report: ReportContext) -> AssessmentPresentationSummary:
         report.subscription_security,
     ):
         if result is not None and result.limitations:
-            limitations.append(
-                "Capability scope/coverage limitations are retained in technical details."
-            )
+            limitations.append(CAPABILITY_SCOPE_NOTICE)
             break
     if report.ai_interpretation and report.ai_interpretation.context_metadata.context_truncated:
         limitations.append("AI context was truncated; interpretation covers only supplied facts.")

@@ -23,6 +23,7 @@ from gqlsleuth.domain.security_review import SecurityCandidateType
 from gqlsleuth.infrastructure.http import HttpClient
 from gqlsleuth.presentation.console import CONSOLE_THEME, render_ai
 from gqlsleuth.presentation.object_lookup import FOLLOW_UP_NOTICE
+from gqlsleuth.presentation.responses import MAX_COMPACT_MUTATION_RESPONSE_BYTES
 from gqlsleuth.reporting.builder import build_report
 from gqlsleuth.reporting.models import ReportFormat
 from gqlsleuth.reporting.operation_review import operation_review_section
@@ -41,7 +42,6 @@ def ai_console(result, verbose=False):
         Console(file=stream, width=100, height=25, no_color=True, theme=CONSOLE_THEME),
         result,
         verbose=verbose,
-        include_operations=False,
     )
     return " ".join(stream.getvalue().split())
 
@@ -68,21 +68,26 @@ def test_review_precedes_execution_without_duplicate_inventory(phase_ten_scan, m
     scan, _ = phase_ten_scan("type Query { user(id: ID!): User } type User { id: ID }", mode=mode)
     before = deepcopy(scan)
     output = capture(scan, verbose=verbose)
-    assert output.index("OPERATION REVIEW") < output.index("QUERY EXECUTION")
-    assert output.count("OPERATION REVIEW") == 1
-    assert output.count("Query: user") == 1
+    heading = "OPERATION REVIEW" if verbose else "DISCOVERED OPERATIONS"
+    assert output.index(heading) < output.index("QUERY EXECUTION")
+    assert output.count(heading) == 1
+    if verbose:
+        assert output.count("Query: user") == 1
     assert scan == before
     skipped = replace(scan, executions=(), execution_evidence=())
-    assert "OPERATION REVIEW" in capture(skipped, verbose=verbose)
+    assert heading in capture(skipped, verbose=verbose)
 
 
 @pytest.mark.parametrize("verbose", [False, True])
 def test_single_endpoint_inherited_only_by_final_reviews(prepared, verbose):
     scan, _, ai = prepared
     output = capture(scan, ai, verbose=verbose)
-    review = output.split("OPERATION REVIEW", 1)[1].split("QUERY EXECUTION", 1)[0]
-    shortlist = output.split("PRIORITIZED REVIEW", 1)[1].split("OPERATION REVIEW", 1)[0]
-    assert "Endpoint:" not in review and "Endpoint:" not in shortlist
+    boundary = "OPERATION REVIEW" if verbose else "EXECUTION RESULTS"
+    shortlist = output.split("PRIORITIZED REVIEW", 1)[1].split(boundary, 1)[0]
+    assert "Endpoint:" not in shortlist
+    if verbose:
+        review = output.split(boundary, 1)[1].split("QUERY EXECUTION", 1)[0]
+        assert "Endpoint:" not in review
     assert "GraphQL endpoint: https://example.com/graphql" in output
     report = build_report(scan, ai_interpretation=ai)
     from gqlsleuth.reporting.presentation import human_sections
@@ -215,11 +220,10 @@ def test_compact_quality_counts_distinguish_fields_and_categories(prepared, fiel
     )
     compact = ai_console(result)
     total = len(result.interpretation.operation_interpretations)
-    assert f"{total - fields}/{total} retained; {fields} withheld" in compact
+    assert f"{total - fields}/{total} retained; {fields} withheld" not in compact
     assert "Other withheld fields:" not in compact and "potential issue" not in compact
-    assert "not a Finding or vulnerability confirmation" in compact
-    if warnings:
-        assert f"{warnings} warning" in compact and f"{fields} field" in compact
+    assert "Advisory AI interpretation" in compact
+    assert "warning categories" not in compact and "fields withheld" not in compact
     detailed = ai_console(result, verbose=True)
     for line in quality_summary_lines(result):
         assert line in detailed
@@ -247,14 +251,15 @@ def test_empty_ai_and_truncation_remain_explicit(prepared):
         ),
     )
     output = ai_console(result)
-    assert "No operation interpretations supplied" in output
-    assert "7 operations" in output and "context truncated" in output
+    assert "AI status: SUCCESS" in output
+    assert "7 operations" not in output and "context truncated" not in output
+    assert "7 omitted from bounded context" in ai_console(result, verbose=True)
 
 
 def test_missing_field_accounting_does_not_invent_retention_counts(prepared):
     _, _, result = prepared
     output = ai_console(replace(result, withheld_fields=None))
-    assert "supplied; withholding accounting unavailable" in output
+    assert "withholding accounting" not in output
     assert "retained;" not in output
 
 
@@ -294,10 +299,10 @@ def test_multiple_mutation_responses_include_transport_failure(phase_ten_scan):
         b"",
         b'{"errors":[{"message":"PRIVATE_CANARY"}]}',
         b'{"data":{"token":"PRIVATE_CANARY"}}',
-        b"x" * 5000,
+        b"x" * (MAX_COMPACT_MUTATION_RESPONSE_BYTES + 23),
     ],
 )
-def test_mutation_preview_compact_layout_preserves_policy(phase_ten_scan, body):
+def test_mutation_execution_compact_layout_shows_observed_values(phase_ten_scan, body):
     safe, _ = phase_ten_scan(
         "type Query { health: String } type Mutation { createUser: User } type User { id: ID }"
     )
@@ -309,10 +314,12 @@ def test_mutation_preview_compact_layout_preserves_policy(phase_ten_scan, body):
         )
     before = deepcopy(result)
     output = capture(result)
-    assert "Status:" in output and "HTTP: 200" in output and "Duration:" in output
+    assert "Status:" in output and "HTTP: 200" in output and "Duration:" not in output
     assert "METADATA" not in output and "\nBODY" not in output
-    assert "Observed response:" in output
-    assert "PRIVATE_CANARY" not in output
-    if len(body) > 4096:
-        assert "4 KiB" in output
+    assert ("Response:" in output) is bool(body)
+    assert ("PRIVATE_CANARY" in output) is (b"PRIVATE_CANARY" in body)
+    assert ("Empty response body." in output) is (not body)
+    if len(body) > MAX_COMPACT_MUTATION_RESPONSE_BYTES:
+        assert "Response truncated" in output
+        assert result.execution_evidence[0].response_body == body
     assert result == before
