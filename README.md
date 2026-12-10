@@ -2,7 +2,7 @@
 
 **GQLSleuth** is an open-source Python CLI for **authorized GraphQL security assessments**. It helps security testers discover GraphQL endpoints, inspect schemas and operations, run controlled checks, and review evidence-backed results.
 
-**SAFE by default · Explicitly confirmed ACTIVE testing · Optional local AI**
+**SAFE is the default · Explicitly confirmed ACTIVE testing · Optional local AI**
 
 [PyPI](https://pypi.org/project/gqlsleuth/) · [Releases](https://github.com/Tomas-Ortiz/gqlsleuth/releases) · [Detailed user guide](docs/USER_GUIDE.md)
 
@@ -27,7 +27,7 @@ GQLSleuth **supports the analyst; it does not replace manual security testing or
 
 ## Installation
 
-Requires **Python 3.13 or later**. CI currently validates Python 3.13 on Windows and Ubuntu; macOS is not part of the CI matrix.
+Requires **Python >=3.13**. CI currently validates Python 3.13 on Windows and Ubuntu; macOS is not part of the CI matrix.
 
 Create and activate a virtual environment:
 
@@ -48,16 +48,17 @@ source .venv/bin/activate
 Install the published package from PyPI:
 
 ```bash
-python -m pip install --upgrade gqlsleuth
+pip install gqlsleuth
 gqlsleuth version
 gqlsleuth --help
+To upgrade an existing installation, run `pip install --upgrade gqlsleuth`.
 ```
 
 The virtual environment avoids modifying system-managed Python installations (especially on Kali Linux). If the shell cannot locate `gqlsleuth`, use the activated environment or run `python -m gqlsleuth`.
 
 For repository development, use `uv` as documented in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Quick start
+## Quick Start
 
 Replace `https://authorized.example/graphql` with an **endpoint you are authorized to test**. The example domain is a placeholder.
 
@@ -98,9 +99,11 @@ gqlsleuth scan https://authorized.example/graphql -f json,markdown,html -o ./rep
 gqlsleuth scan https://authorized.example/graphql -H "Authorization: Bearer TOKEN"
 ```
 
+AI is optional and uses the local Ollama service at `http://127.0.0.1:11434` when enabled.
+
 For named-context comparisons, transport options and dedicated checks, see the [detailed user guide](docs/USER_GUIDE.md).
 
-## Security capabilities
+## Capability reference
 
 In addition to generic SAFE/ACTIVE scanning, GQLSleuth offers opt-in workflows for specific checks:
 
@@ -121,6 +124,8 @@ GQLSleuth distinguishes several kinds of output:
 - **Prioritized Review / candidates:** Operations and structures worth investigating, **not confirmed vulnerabilities**. CRITICAL/HIGH indicate review interest, not CVSS severity.
 - **Controls observed and unresolved checks:** Results of the exact requests or policies evaluated, not assurance about the entire application.
 - **AI-assisted interpretation:** Optional advisory hypotheses and next steps based on bounded scan facts. AI neither executes target requests nor creates Findings or Evidence.
+
+A completed scan exits 0 even if target requests fail or no endpoint is confirmed; inspect the results and limitations rather than treating the exit code as a security verdict.
 
 A successful GraphQL operation, HTTP 200, or enabled introspection alone does **not** prove a security vulnerability. Likewise, zero Findings does not establish that a target is secure.
 
