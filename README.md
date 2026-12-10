@@ -4,13 +4,13 @@
 
 **SAFE is the default · Explicitly confirmed ACTIVE testing · Optional local AI**
 
-[PyPI](https://pypi.org/project/gqlsleuth/) · [Releases](https://github.com/Tomas-Ortiz/gqlsleuth/releases) · [Detailed user guide](docs/USER_GUIDE.md)
+[PyPI](https://pypi.org/project/gqlsleuth/) · [Releases](https://github.com/Tomas-Ortiz/gqlsleuth/releases) · [Detailed user guide](https://github.com/Tomas-Ortiz/gqlsleuth/blob/main/docs/USER_GUIDE.md)
 
 > **Authorized testing only.** GQLSleuth sends real requests to the target. ACTIVE operations can change application state; review each preview before confirming execution.
 
 ## Demo
 
-![GQLSleuth demo — ACTIVE assessment with local AI](assets/gqlsleuth-demo.gif)
+![GQLSleuth demo — ACTIVE assessment with local AI](https://raw.githubusercontent.com/Tomas-Ortiz/gqlsleuth/main/assets/gqlsleuth-demo.gif)
 
 *ACTIVE + AI demonstration against an intentionally vulnerable GraphQL training application (DVGA on Pentest Ground).*
 
@@ -51,12 +51,13 @@ Install the published package from PyPI:
 pip install gqlsleuth
 gqlsleuth version
 gqlsleuth --help
-To upgrade an existing installation, run `pip install --upgrade gqlsleuth`.
 ```
+
+To upgrade an existing installation, run `pip install --upgrade gqlsleuth`.
 
 The virtual environment avoids modifying system-managed Python installations (especially on Kali Linux). If the shell cannot locate `gqlsleuth`, use the activated environment or run `python -m gqlsleuth`.
 
-For repository development, use `uv` as documented in [CONTRIBUTING.md](CONTRIBUTING.md).
+For repository development, use `uv` as documented in [CONTRIBUTING.md](https://github.com/Tomas-Ortiz/gqlsleuth/blob/main/CONTRIBUTING.md).
 
 ## Quick Start
 
@@ -101,7 +102,7 @@ gqlsleuth scan https://authorized.example/graphql -H "Authorization: Bearer TOKE
 
 AI is optional and uses the local Ollama service at `http://127.0.0.1:11434` when enabled.
 
-For named-context comparisons, transport options and dedicated checks, see the [detailed user guide](docs/USER_GUIDE.md).
+For named-context comparisons, transport options and dedicated checks, see the [detailed user guide](https://github.com/Tomas-Ortiz/gqlsleuth/blob/main/docs/USER_GUIDE.md).
 
 ## Capability reference
 
@@ -114,7 +115,7 @@ In addition to generic SAFE/ACTIVE scanning, GQLSleuth offers opt-in workflows f
 | **Authentication** | Bearer-token and authentication-control checks |
 | **GraphQL features** | File uploads, federation and WebSocket Subscriptions |
 
-Most dedicated tests need explicit flags, known inputs and/or confirmation; **they are not automatically executed by `--mode active`**. See the [capability reference](docs/USER_GUIDE.md#capability-reference) for prerequisites, exact CLI syntax, limits and interpretation.
+Most dedicated tests need explicit flags, known inputs and/or confirmation; **they are not automatically executed by `--mode active`**. See the [capability reference](https://github.com/Tomas-Ortiz/gqlsleuth/blob/main/docs/USER_GUIDE.md#capability-reference) for prerequisites, exact CLI syntax, limits and interpretation.
 
 ## Understanding the results
 
@@ -137,17 +138,17 @@ A successful GraphQL operation, HTTP 200, or enabled introspection alone does **
 - Reports can contain exact GraphQL variables and raw application responses, including sensitive data. Review and protect them before sharing.
 - Local AI is optional. Its conclusions require analyst validation and cannot override deterministic results or consent decisions.
 
-See [Security policy](SECURITY.md) for privately reporting vulnerabilities **in GQLSleuth itself**.
+See [Security policy](https://github.com/Tomas-Ortiz/gqlsleuth/blob/main/SECURITY.md) for privately reporting vulnerabilities **in GQLSleuth itself**.
 
 ## Documentation
 
-- [Detailed user guide](docs/USER_GUIDE.md) — CLI options, introspection behavior, output, security capabilities, constraints and AI.
-- [Architecture and project specification](docs/ARCHITECTURE.md) — design decisions and technical internals.
-- [Contributing](CONTRIBUTING.md) — development environment and validation.
-- [Changelog](CHANGELOG.md) — version-by-version changes.
-- [Release procedure](docs/RELEASING.md) — packaging, validation and PyPI publishing.
-- [Local demonstration](examples/README.md) — test without an external target.
+- [Detailed user guide](https://github.com/Tomas-Ortiz/gqlsleuth/blob/main/docs/USER_GUIDE.md) — CLI options, introspection behavior, output, security capabilities, constraints and AI.
+- [Architecture and project specification](https://github.com/Tomas-Ortiz/gqlsleuth/blob/main/docs/ARCHITECTURE.md) — design decisions and technical internals.
+- [Contributing](https://github.com/Tomas-Ortiz/gqlsleuth/blob/main/CONTRIBUTING.md) — development environment and validation.
+- [Changelog](https://github.com/Tomas-Ortiz/gqlsleuth/blob/main/CHANGELOG.md) — version-by-version changes.
+- [Release procedure](https://github.com/Tomas-Ortiz/gqlsleuth/blob/main/docs/RELEASING.md) — packaging, validation and PyPI publishing.
+- [Local demonstration](https://github.com/Tomas-Ortiz/gqlsleuth/blob/main/examples/README.md) — test without an external target.
 
 ## License
 
-GQLSleuth is released under the [MIT License](LICENSE).
+GQLSleuth is released under the [MIT License](https://github.com/Tomas-Ortiz/gqlsleuth/blob/main/LICENSE).

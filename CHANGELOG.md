@@ -4,6 +4,15 @@ User-visible changes are recorded here. A prepared release entry does not imply 
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-10
+
+### Documentation
+
+- Use the same README on GitHub and PyPI, with an animated demo GIF and absolute documentation
+  links that work on both sites.
+- Move the upgrade guidance outside the shell command block.
+- This documentation release contains no runtime or functional changes.
+
 ## [1.1.1] - 2026-12-03
 
 ### Changed
